@@ -6,3 +6,6 @@ samples/CameraAccessAndroid/local.properties
 samples/CameraAccessAndroid/.gradle/
 samples/CameraAccessAndroid/build/
 samples/CameraAccessAndroid/app/build/
+
+# graft's local graph cache — regenerable, not committed (run `graft build`).
+/graft/

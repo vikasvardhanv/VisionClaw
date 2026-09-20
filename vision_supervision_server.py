@@ -63,7 +63,11 @@ class ModelRegistry:
     def get_yolo(self):
         if self.yolo_model is None and YOLO_AVAILABLE:
             logger.info("🚀 Loading YOLOv11 (fast ambient detection)...")
-            self.yolo_model = YOLO("yolov11n.pt")
+            import os
+            model_path = os.path.expanduser("~/yolo11n.pt")
+            if not os.path.exists(model_path):
+                model_path = "yolov11n.pt"  # fallback to cache
+            self.yolo_model = YOLO(model_path)
             if torch:
                 self.yolo_model.to(self.device)
         return self.yolo_model
