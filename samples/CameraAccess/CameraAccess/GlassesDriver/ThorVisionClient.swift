@@ -174,18 +174,20 @@ public class ThorVisionClient: ObservableObject {
     }
   }
 
+  /// Continuous scan stream. Always YOLO — grounding is far too slow to run
+  /// per frame, so a target prompt never reaches this path. One-shot grounding
+  /// goes through `locate(image:prompt:)` instead.
   public func processLiveFrame(image: UIImage, targetPrompt: String? = nil) {
-    let actualPrompt = targetPrompt ?? self.targetPrompt
     guard isLiveDetectionActive, !isProcessingFrame else { return }
     let now = Date()
-    // YOLO runs ~14ms on Thor, so hold 12 FPS whether or not a prompt is set.
+    // YOLO runs ~14ms on Thor, so hold 12 FPS.
     guard now.timeIntervalSince(lastProcessTime) >= 0.08 else { return }
     lastProcessTime = now
     isProcessingFrame = true
 
     Task {
       do {
-        let result = try await self.analyze(image: image, returnAnnotated: true, targetPrompt: actualPrompt)
+        let result = try await self.analyze(image: image, returnAnnotated: true, targetPrompt: nil)
         await MainActor.run {
           self.liveDetections = result.detections
           self.liveAnnotatedImage = result.annotatedImage
@@ -243,19 +245,25 @@ public class ThorVisionClient: ObservableObject {
     request.setValue("application/json", forHTTPHeaderField: "Content-Type")
     request.networkServiceType = .responsiveAV
 
-    // Vision is YOLO only. A target prompt narrows the results client-side;
-    // free-form reasoning goes to Agent Zero, not to a second vision model.
+    // A prompt means the user explicitly asked to find something, which is the
+    // only case that reaches LocateAnything. The scan stream passes none, so it
+    // always stays on YOLO.
+    let prompt = targetPrompt?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    let isGrounding = !prompt.isEmpty
+
     var payload: [String: Any] = [
       "image_base64": base64String,
       "focus_zone_scale": 0.5,
       "return_annotated": returnAnnotated,
       "return_crops": false,
-      "model": "yolo-ambient",
-      "route": "fast-ambient"
+      "model": isGrounding ? "locate-anything-3b" : "yolo-ambient",
+      "route": isGrounding ? "locate-grounding" : "fast-ambient"
     ]
 
-    if let prompt = targetPrompt, !prompt.isEmpty {
+    if isGrounding {
       payload["prompt"] = prompt
+      // Grounding runs for seconds; the ambient default would abort it.
+      request.timeoutInterval = 45
     }
 
     request.httpBody = try JSONSerialization.data(withJSONObject: payload)

@@ -302,6 +302,38 @@ public class EDITHVoiceAssistant: NSObject, ObservableObject {
     return true
   }
 
+  /// True only when the user asks to pinpoint something in the current frame,
+  /// e.g. "where is my wallet" or "what do you find in the picture".
+  /// This is the one path that reaches LocateAnything; everything else is YOLO.
+  private func isLocateQuery(_ query: String) -> Bool {
+    let lower = query.lowercased()
+    if lower.hasPrefix("where is") || lower.hasPrefix("where are") { return true }
+
+    let locateVerbs = ["find", "locate", "point out", "spot", "show me"]
+    let imageNouns = ["picture", "image", "photo", "frame", "shot", "view"]
+    let hasVerb = locateVerbs.contains { lower.contains($0) }
+    let hasNoun = imageNouns.contains { lower.contains($0) }
+    return hasVerb && hasNoun
+  }
+
+  /// Strips the question scaffolding so only the target object is sent for
+  /// grounding: "what do you find in the picture, my keys" -> "my keys".
+  private func groundingTarget(from query: String) -> String {
+    var t = query.lowercased()
+    for phrase in ["what do you find in the", "what can you find in the",
+                   "can you find the", "can you find", "do you find",
+                   "where is the", "where is", "where are the", "where are",
+                   "point out the", "point out", "locate the", "locate",
+                   "show me the", "show me", "find the", "find",
+                   "in the picture", "in the image", "in the photo",
+                   "in the frame", "in this picture", "in this image"] {
+      t = t.replacingOccurrences(of: phrase, with: " ")
+    }
+    t = t.replacingOccurrences(of: "?", with: " ")
+    let cleaned = t.trimmingCharacters(in: .whitespacesAndNewlines)
+    return cleaned.isEmpty ? query : cleaned
+  }
+
   /// Detects if the user is asking EDITH to DO something via Agent Zero
   /// (vs just asking a question that Thor LLM can answer).
   private func isAgentTask(_ query: String) -> Bool {
@@ -371,7 +403,15 @@ public class EDITHVoiceAssistant: NSObject, ObservableObject {
       var answer: String
       var directAudio: Data? = nil
 
-      if needsAgent {
+      if isLocateQuery(query), let frame = frameImage {
+        // --- Grounding path: the only route that reaches LocateAnything ---
+        let target = groundingTarget(from: query)
+        NSLog("[EDITH] Routing to LocateAnything for target '%@'", target)
+        let located = try await ThorVisionClient.shared.analyze(
+          image: frame, returnAnnotated: true, targetPrompt: target
+        )
+        answer = located.summaryText
+      } else if needsAgent {
         // --- Agent Zero path: full autonomous execution with Nexus/VPS/Thor/web access ---
         NSLog("[EDITH] Routing to Agent Zero for autonomous execution")
         answer = await AgentZeroClient.shared.dispatch(

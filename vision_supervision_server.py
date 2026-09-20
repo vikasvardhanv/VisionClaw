@@ -53,6 +53,9 @@ class ModelRegistry:
 
     def __init__(self):
         self.yolo_model = None
+        self.locate_model = None
+        self.locate_processor = None
+        self.locate_failed = False
         self.device = "cuda" if torch and torch.cuda.is_available() else "cpu"
 
     def get_yolo(self):
@@ -66,6 +69,28 @@ class ModelRegistry:
             if torch:
                 self.yolo_model.to(self.device)
         return self.yolo_model
+
+    def get_locate_anything(self):
+        """Only ever called from the explicit locate-grounding route, never
+        from the ambient stream — this model takes seconds per frame."""
+        if self.locate_failed:
+            return None, None
+        if self.locate_model is None and TORCH_AVAILABLE:
+            logger.info("🚀 Loading NVIDIA LocateAnything-3B (first grounding request)...")
+            try:
+                from transformers import AutoModelForCausalLM, AutoProcessor
+                name = "nvidia/LocateAnything-3B"
+                self.locate_processor = AutoProcessor.from_pretrained(name, trust_remote_code=True)
+                self.locate_model = AutoModelForCausalLM.from_pretrained(
+                    name, trust_remote_code=True, device_map=self.device,
+                    torch_dtype=torch.float16,
+                )
+                logger.info("✓ LocateAnything-3B ready")
+            except Exception as e:
+                logger.warning(f"LocateAnything-3B unavailable ({e}); grounding falls back to YOLO")
+                self.locate_failed = True
+                self.locate_model = None
+        return self.locate_model, self.locate_processor
 
 models = ModelRegistry()
 
@@ -129,6 +154,67 @@ def run_yolo_detect(image_cv: np.ndarray, conf_threshold: float = 0.4) -> Tuple[
 
 
 # ════════════════════════════════════════════════════════════════════════════════
+# TARGETED GROUNDING (NVIDIA LocateAnything-3B) — explicit requests only
+# ════════════════════════════════════════════════════════════════════════════════
+
+def run_locate_anything(image_cv: np.ndarray, prompt: str) -> Tuple[List[Dict], np.ndarray, float]:
+    """Open-vocabulary grounding for 'find the X' style questions.
+
+    Seconds per frame, so this must never be reached from the ambient stream.
+    Falls back to YOLO whenever the model is missing or inference fails.
+    """
+    model, processor = models.get_locate_anything()
+    if model is None:
+        return run_yolo_detect(image_cv)
+
+    start = time.time()
+    try:
+        from PIL import Image
+        pil = Image.fromarray(cv2.cvtColor(image_cv, cv2.COLOR_BGR2RGB))
+        inputs = processor(text=prompt, images=pil, return_tensors="pt").to(models.device)
+        with torch.no_grad():
+            out = model.generate(**inputs, max_new_tokens=128)
+        text = processor.batch_decode(out, skip_special_tokens=True)[0]
+    except Exception as e:
+        logger.warning(f"LocateAnything inference failed ({e}); using YOLO for this frame")
+        return run_yolo_detect(image_cv)
+
+    elapsed = (time.time() - start) * 1000
+    annotated = image_cv.copy()
+    detections = []
+
+    # Model emits bbox coordinates inline; pull the first 4 numbers out.
+    import re
+    nums = re.findall(r"-?\d+\.?\d*", text)
+    if len(nums) >= 4:
+        x1, y1, x2, y2 = (float(n) for n in nums[:4])
+        h, w = image_cv.shape[:2]
+        # Normalised coordinates come back in 0-1; scale them to pixels.
+        if max(x1, y1, x2, y2) <= 1.0:
+            x1, x2 = x1 * w, x2 * w
+            y1, y2 = y1 * h, y2 * h
+        detections.append({
+            "label": prompt[:60],
+            "confidence": 0.9,
+            "bbox": [x1, y1, x2, y2],
+            "target_match": True,
+        })
+        cv2.rectangle(annotated, (int(x1), int(y1)), (int(x2), int(y2)), (0, 0, 255), 3)
+        cv2.putText(annotated, "LOCATED", (int(x1), int(y1) - 12),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 255), 2)
+    else:
+        detections.append({
+            "label": prompt[:60],
+            "confidence": 0.0,
+            "bbox": [],
+            "description": text[:200],
+        })
+
+    logger.info(f"✓ LocateAnything grounded '{prompt[:40]}' in {elapsed:.0f}ms")
+    return detections, annotated, elapsed
+
+
+# ════════════════════════════════════════════════════════════════════════════════
 # FASTAPI SERVER (matches existing /v1/vision/analyze API)
 # ════════════════════════════════════════════════════════════════════════════════
 
@@ -155,7 +241,10 @@ async def health_check():
         "status": "healthy",
         "models": [
             "yolo-ambient" if YOLO_AVAILABLE else None,
+            "locate-anything-3b" if (TORCH_AVAILABLE and not models.locate_failed) else None,
         ],
+        "yolo_loaded": models.yolo_model is not None,
+        "locate_loaded": models.locate_model is not None,
         "device": models.device,
         "version": "1.0"
     }
@@ -181,10 +270,20 @@ async def analyze_vision(req: VisionAnalyzeRequest, background_tasks: Background
         h, w = image_cv.shape[:2]
         process_start = time.time()
 
-        # YOLO only - fast ambient detection on demand
-        detections, annotated, latency = run_yolo_detect(image_cv, req.conf_threshold)
-        model_used = "yolo-ambient"
-        route_taken = "fast-ambient"
+        # Grounding is opt-in: the client must ask for it by route AND supply a
+        # prompt. Everything else — including the continuous stream — is YOLO.
+        wants_grounding = (req.route == "locate-grounding"
+                           and req.prompt is not None
+                           and req.prompt.strip() != "")
+
+        if wants_grounding:
+            detections, annotated, latency = run_locate_anything(image_cv, req.prompt.strip())
+            model_used = "locate-anything-3b" if not models.locate_failed else "yolo-ambient"
+            route_taken = "locate-grounding"
+        else:
+            detections, annotated, latency = run_yolo_detect(image_cv, req.conf_threshold)
+            model_used = "yolo-ambient"
+            route_taken = "fast-ambient"
 
         processing_time = (time.time() - process_start) * 1000
 
