@@ -78,10 +78,12 @@ class ModelRegistry:
         if self.locate_model is None and TORCH_AVAILABLE:
             logger.info("🚀 Loading NVIDIA LocateAnything-3B (first grounding request)...")
             try:
-                from transformers import AutoModelForCausalLM, AutoProcessor
+                from transformers import AutoModel, AutoProcessor
                 name = "nvidia/LocateAnything-3B"
+                # The repo's auto_map exposes AutoModel only; AutoModelForCausalLM
+                # raises "Unrecognized configuration class" for this config.
                 self.locate_processor = AutoProcessor.from_pretrained(name, trust_remote_code=True)
-                self.locate_model = AutoModelForCausalLM.from_pretrained(
+                self.locate_model = AutoModel.from_pretrained(
                     name, trust_remote_code=True, device_map=self.device,
                     torch_dtype=torch.float16,
                 )
