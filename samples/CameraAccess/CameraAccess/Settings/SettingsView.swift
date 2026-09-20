@@ -99,7 +99,7 @@ struct SettingsView: View {
             Text("Host URL")
               .font(.caption)
               .foregroundColor(.secondary)
-            TextField("http://192.168.0.152:8300", text: $thorVisionHost)
+            TextField("http://100.114.48.60:5081", text: $thorVisionHost)
               .autocapitalization(.none)
               .disableAutocorrection(true)
               .keyboardType(.URL)

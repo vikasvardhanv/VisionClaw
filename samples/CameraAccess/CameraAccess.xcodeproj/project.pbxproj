@@ -59,6 +59,7 @@
 		E6DA451E2E79A63100E3F688 /* CardView.swift in Sources */ = {isa = PBXBuildFile; fileRef = E6DA45172E79A63100E3F688 /* CardView.swift */; };
 		E6DA451F2E79A63100E3F688 /* MockDeviceKitView.swift in Sources */ = {isa = PBXBuildFile; fileRef = E6DA451A2E79A63100E3F688 /* MockDeviceKitView.swift */; };
 		E6FD3BCE2EB4D53A00E7FE5D /* NonStreamView.swift in Sources */ = {isa = PBXBuildFile; fileRef = E6FD3BCD2EB4D53A00E7FE5D /* NonStreamView.swift */; };
+		EBD67F4B306090FF00E21ABA /* AgentZeroClient 2.swift in Sources */ = {isa = PBXBuildFile; fileRef = EBD67F4A306090FF00E21ABA /* AgentZeroClient 2.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -140,6 +141,7 @@
 		E6DA45182E79A63100E3F688 /* MockDeviceCardView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MockDeviceCardView.swift; sourceTree = "<group>"; };
 		E6DA451A2E79A63100E3F688 /* MockDeviceKitView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MockDeviceKitView.swift; sourceTree = "<group>"; };
 		E6FD3BCD2EB4D53A00E7FE5D /* NonStreamView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NonStreamView.swift; sourceTree = "<group>"; };
+		EBD67F4A306090FF00E21ABA /* AgentZeroClient 2.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "AgentZeroClient 2.swift"; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFileSystemSynchronizedRootGroup section */
@@ -301,6 +303,7 @@
 		A1B2C3D42F50000100000001 /* GlassesDriver */ = {
 			isa = PBXGroup;
 			children = (
+				EBD67F4A306090FF00E21ABA /* AgentZeroClient 2.swift */,
 				A1B2C3D42F50000200000001 /* CustomGlassesManager.swift */,
 				A1B2C3D42F50000200000002 /* ThorVisionClient.swift */,
 				A1B2C3D42F50000200000003 /* GlassesScanSheetView.swift */,
@@ -469,6 +472,7 @@
 				E6FD3BCE2EB4D53A00E7FE5D /* NonStreamView.swift in Sources */,
 				A1B2C3D42F0A000200000001 /* GeminiConfig.swift in Sources */,
 				A1B2C3D42F0A000200000002 /* GeminiLiveService.swift in Sources */,
+				EBD67F4B306090FF00E21ABA /* AgentZeroClient 2.swift in Sources */,
 				A1B2C3D42F0A000200000003 /* AudioManager.swift in Sources */,
 				A1B2C3D42F0A000200000004 /* GeminiSessionViewModel.swift in Sources */,
 				9DD894B22F4047630090B9B9 /* SettingsManager.swift in Sources */,

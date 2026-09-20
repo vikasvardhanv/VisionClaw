@@ -7,7 +7,7 @@ public class AgentZeroClient {
   private let session = URLSession.shared
 
   public func dispatch(task: String, visionContext: String?, conversationHistory: [[String: String]]) async -> String {
-    guard let url = URL(string: "http://thor:5080/v1/chat/completions") else {
+    guard let url = URL(string: "\(Secrets.agentZeroHost)/v1/chat/completions") else {
       return "Agent Zero connection error."
     }
 

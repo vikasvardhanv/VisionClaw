@@ -106,7 +106,7 @@ public class ThorVisionClient: ObservableObject {
   @Published public var targetPrompt: String = ""
   @Published public var frameWidth: Double = 960
   @Published public var frameHeight: Double = 1440
-  @Published public var activeModel: String = "locate-anything"
+  @Published public var activeModel: String = "yolo-ambient"
   @Published public var availableServerModels: [String] = []
   private var isProcessingFrame: Bool = false
   private var lastProcessTime: Date = .distantPast
@@ -178,9 +178,8 @@ public class ThorVisionClient: ObservableObject {
     let actualPrompt = targetPrompt ?? self.targetPrompt
     guard isLiveDetectionActive, !isProcessingFrame else { return }
     let now = Date()
-    // Use 0.08s for YOLOv8 (12 FPS), but slow down to 0.5s (2 FPS) for Locate Anything to prevent GPU backlog
-    let requiredInterval: TimeInterval = (!actualPrompt.isEmpty) ? 0.5 : 0.08
-    guard now.timeIntervalSince(lastProcessTime) >= requiredInterval else { return }
+    // YOLO runs ~14ms on Thor, so hold 12 FPS whether or not a prompt is set.
+    guard now.timeIntervalSince(lastProcessTime) >= 0.08 else { return }
     lastProcessTime = now
     isProcessingFrame = true
 
@@ -205,12 +204,7 @@ public class ThorVisionClient: ObservableObject {
 
   public var baseURL: String {
     let custom = SettingsManager.shared.thorVisionHost.trimmingCharacters(in: .whitespacesAndNewlines)
-    if !custom.isEmpty && custom != "http://100.114.48.60:8300" {
-      return custom
-    }
-    // Deploy to Thor GPU server on port 5081 (Vision Supervision)
-    // Port 5080: Agent Zero (CEO)
-    return "http://thor:5081"
+    return custom.isEmpty ? Secrets.thorVisionHost : custom
   }
 
   /// Sends a camera frame to Thor YOLOv8 + Supervision (or LocateAnything) for object detection & annotation
@@ -249,17 +243,15 @@ public class ThorVisionClient: ObservableObject {
     request.setValue("application/json", forHTTPHeaderField: "Content-Type")
     request.networkServiceType = .responsiveAV
 
-    // Dual-engine routing: YOLO for ambient, LocateAnything-3B for targeted grounding
-    let hasTargetPrompt = (targetPrompt?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
-    let model = hasTargetPrompt ? "locate-anything-3b" : "yolo-ambient"
-
+    // Vision is YOLO only. A target prompt narrows the results client-side;
+    // free-form reasoning goes to Agent Zero, not to a second vision model.
     var payload: [String: Any] = [
       "image_base64": base64String,
       "focus_zone_scale": 0.5,
       "return_annotated": returnAnnotated,
       "return_crops": false,
-      "model": model,
-      "route": hasTargetPrompt ? "locate-grounding" : "fast-ambient"
+      "model": "yolo-ambient",
+      "route": "fast-ambient"
     ]
 
     if let prompt = targetPrompt, !prompt.isEmpty {
@@ -502,7 +494,8 @@ public class ThorVisionClient: ObservableObject {
       piperReq.httpMethod = "POST"
       piperReq.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
       piperReq.networkServiceType = .responsiveAV
-      piperReq.timeoutInterval = 2.0
+      // Piper answers in ~1.3s over Tailscale; a 2s budget aborted valid responses.
+      piperReq.timeoutInterval = 6.0
       piperReq.httpBody = bodyData
       if let (pData, pResp) = try? await session.data(for: piperReq),
          let pHttp = pResp as? HTTPURLResponse, pHttp.statusCode == 200, pData.count > 100 {
@@ -516,7 +509,8 @@ public class ThorVisionClient: ObservableObject {
       qwenReq.httpMethod = "POST"
       qwenReq.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
       qwenReq.networkServiceType = .responsiveAV
-      qwenReq.timeoutInterval = 2.5
+      // Qwen3-TTS measures ~2.7s over Tailscale.
+      qwenReq.timeoutInterval = 10.0
       qwenReq.httpBody = bodyData
       if let (qData, qResp) = try? await session.data(for: qwenReq),
          let qHttp = qResp as? HTTPURLResponse, qHttp.statusCode == 200, qData.count > 100 {

@@ -71,7 +71,9 @@ final class SettingsManager: ObservableObject {
   var thorVisionHost: String {
     get {
       let saved = defaults.string(forKey: Key.thorVisionHost.rawValue) ?? ""
-      if !saved.isEmpty && saved != "http://100.114.48.60:8300" {
+      // Port 8300 is the retired vision server; a device that already stored it
+      // would otherwise keep hitting a dead port forever.
+      if !saved.isEmpty && !saved.contains(":8300") {
         return saved
       }
       return Secrets.thorVisionHost
