@@ -69,9 +69,14 @@ public class EDITHVoiceAssistant: NSObject, ObservableObject {
       }
     }
 
-    let micStatus = await withCheckedContinuation { continuation in
-      AVAudioSession.sharedInstance().requestRecordPermission { granted in
-        continuation.resume(returning: granted)
+    let micStatus: Bool
+    if #available(iOS 17.0, *) {
+      micStatus = await AVAudioApplication.requestRecordPermissionWithCompletionHandler()
+    } else {
+      micStatus = await withCheckedContinuation { continuation in
+        AVAudioSession.sharedInstance().requestRecordPermission { granted in
+          continuation.resume(returning: granted)
+        }
       }
     }
 
