@@ -1,0 +1,582 @@
+//
+// EDITHVoiceAssistant.swift
+// VisionClaw - Smart Glasses E.D.I.T.H. Voice Assistant
+//
+// Always-Awake Continuous Conversational Assistant:
+// No wake word required. When active, it continuously listens to the user.
+// As the user speaks, it understands and speaks back immediately.
+// When paused, it completely pauses and stops all listening.
+//
+
+import AVFoundation
+import Foundation
+import Speech
+import SwiftUI
+import UIKit
+
+public enum EDITHState: String {
+  case idle = "Paused"
+  case listening = "Listening"
+  case thinking = "Thinking"
+  case speaking = "Speaking"
+}
+
+@MainActor
+public class EDITHVoiceAssistant: NSObject, ObservableObject {
+  public static let shared = EDITHVoiceAssistant()
+
+  // Published State for UI
+  @Published public var state: EDITHState = .idle
+  @Published public var isVoiceActive: Bool = false
+  @Published public var userTranscript: String = ""
+  @Published public var edithResponse: String = ""
+  @Published public var lastSpokenText: String = ""
+  @Published public var audioLevel: Float = 0.0
+  @Published public var errorMessage: String?
+
+  // Frame provider callback (injected by active view)
+  public var getVisualFrame: (() -> UIImage?)?
+
+  // Audio & Speech Components
+  private let speechRecognizer = SFSpeechRecognizer(locale: Locale(identifier: "en-US"))
+  private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
+  private var recognitionTask: SFSpeechRecognitionTask?
+  private let audioEngine = AVAudioEngine()
+  private let speechSynthesizer = AVSpeechSynthesizer()
+  private var audioPlayer: AVAudioPlayer?
+
+  // Silence endpointing timer
+  private var silenceTimer: Timer?
+  private var isQueryInFlight: Bool = false
+  private var isEDITHSpeaking: Bool = false
+  private var isRestartingRecognizer: Bool = false
+  private var lastRecognizerErrorTime: Date = .distantPast
+
+  // Conversational Multi-Turn History
+  private var conversationHistory: [[String: String]] = []
+
+  override private init() {
+    super.init()
+    speechSynthesizer.delegate = self
+  }
+
+  // MARK: - Lifecycle & Permissions
+
+  public func requestPermissions() async -> Bool {
+    let speechStatus = await withCheckedContinuation { continuation in
+      SFSpeechRecognizer.requestAuthorization { status in
+        continuation.resume(returning: status == .authorized)
+      }
+    }
+
+    let micStatus = await withCheckedContinuation { continuation in
+      AVAudioSession.sharedInstance().requestRecordPermission { granted in
+        continuation.resume(returning: granted)
+      }
+    }
+
+    return speechStatus && micStatus
+  }
+
+  public func startEDITH() async {
+    guard !isVoiceActive else { return }
+
+    let permitted = await requestPermissions()
+    guard permitted else {
+      errorMessage = "Microphone or Speech Recognition permission denied."
+      return
+    }
+
+    do {
+      try setupAudioSession()
+      try installAudioTapAndStartEngine()
+      try startRecognitionTask()
+      isVoiceActive = true
+      state = .listening
+      userTranscript = ""
+      NSLog("[EDITH] Always-awake continuous loop started. Listening to user speech...")
+    } catch {
+      errorMessage = "Failed to start EDITH: \(error.localizedDescription)"
+      NSLog("[EDITH] Start error: %@", error.localizedDescription)
+    }
+  }
+
+  public func stopEDITH() {
+    silenceTimer?.invalidate()
+    silenceTimer = nil
+
+    recognitionTask?.cancel()
+    recognitionTask = nil
+    recognitionRequest?.endAudio()
+    recognitionRequest = nil
+
+    if audioEngine.isRunning {
+      audioEngine.stop()
+      audioEngine.inputNode.removeTap(onBus: 0)
+    }
+
+    speechSynthesizer.stopSpeaking(at: .immediate)
+    audioPlayer?.stop()
+    audioPlayer = nil
+    isEDITHSpeaking = false
+    isVoiceActive = false
+    state = .idle
+    audioLevel = 0.0
+    userTranscript = ""
+    NSLog("[EDITH] Paused completely. All listening stopped.")
+  }
+
+  public func togglePause() {
+    if isVoiceActive {
+      stopEDITH()
+    } else {
+      Task {
+        await startEDITH()
+      }
+    }
+  }
+
+  // MARK: - Audio Session & Audio Tap
+
+  private func setupAudioSession() throws {
+    let session = AVAudioSession.sharedInstance()
+    try session.setCategory(
+      .playAndRecord,
+      mode: .voiceChat,
+      options: [.allowBluetoothHFP, .defaultToSpeaker, .mixWithOthers, .duckOthers]
+    )
+    try session.setPreferredSampleRate(16000)
+    try session.setPreferredIOBufferDuration(0.064)
+    try session.setActive(true, options: .notifyOthersOnDeactivation)
+  }
+
+  private func installAudioTapAndStartEngine() throws {
+    let inputNode = audioEngine.inputNode
+    let recordingFormat = inputNode.outputFormat(forBus: 0)
+
+    inputNode.removeTap(onBus: 0)
+    inputNode.installTap(onBus: 0, bufferSize: 1024, format: recordingFormat) { [weak self] buffer, _ in
+      guard let self = self else { return }
+      guard self.isVoiceActive else { return }
+      guard buffer.frameLength > 0 else { return }
+      guard let channelData = buffer.floatChannelData?[0] else { return }
+
+      // Compute audio level for HUD visual feedback
+      let frames = buffer.frameLength
+      var sum: Float = 0
+      for i in 0..<Int(frames) {
+        sum += abs(channelData[i])
+      }
+      let avg = sum / Float(frames)
+      let level = min(1.0, avg * 12.0)
+
+      Task { @MainActor [weak self] in
+        self?.audioLevel = level
+      }
+
+      // CRITICAL: Mute microphone feed into recognizer while EDITH is speaking
+      // This eliminates echo feedback where EDITH listens to his own voice!
+      guard !self.isEDITHSpeaking else { return }
+      guard let request = self.recognitionRequest else { return }
+      request.append(buffer)
+    }
+
+    audioEngine.prepare()
+    try audioEngine.start()
+  }
+
+  // MARK: - Speech Recognition Task
+
+  private func startRecognitionTask() throws {
+    recognitionTask?.cancel()
+    recognitionTask = nil
+
+    let request = SFSpeechAudioBufferRecognitionRequest()
+    request.shouldReportPartialResults = true
+    request.taskHint = .dictation
+    self.recognitionRequest = request
+
+    recognitionTask = speechRecognizer?.recognitionTask(with: request) { [weak self] result, error in
+      guard let self = self else { return }
+      Task { @MainActor in
+        guard self.isVoiceActive else { return }
+
+        if let result = result {
+          let text = result.bestTranscription.formattedString
+          self.handleLiveTranscription(text: text, isFinal: result.isFinal)
+        }
+
+        if let error = error as? NSError {
+          // Non-fatal error throttling (code 203=cancelled, 216=finished)
+          if error.code != 203 && error.code != 216 {
+            NSLog("[EDITH] Recognizer notice: code=%ld, %@", error.code, error.localizedDescription)
+          }
+
+          let now = Date()
+          guard now.timeIntervalSince(self.lastRecognizerErrorTime) > 1.5 else { return }
+          self.lastRecognizerErrorTime = now
+
+          if self.isVoiceActive && !self.isQueryInFlight && !self.isEDITHSpeaking {
+            Task {
+              try? await Task.sleep(nanoseconds: 800_000_000)
+              if self.isVoiceActive && !self.isQueryInFlight && !self.isEDITHSpeaking {
+                try? self.restartListeningTask()
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  private func restartListeningTask() throws {
+    guard !isRestartingRecognizer else { return }
+    guard isVoiceActive else { return }
+    isRestartingRecognizer = true
+    defer { isRestartingRecognizer = false }
+
+    recognitionRequest?.endAudio()
+    recognitionRequest = nil
+    recognitionTask?.cancel()
+    recognitionTask = nil
+
+    guard isVoiceActive else { return }
+
+    if !audioEngine.isRunning {
+      try audioEngine.start()
+    }
+
+    try startRecognitionTask()
+  }
+
+  // MARK: - Always-Awake Continuous Speech Processing
+
+  private func handleLiveTranscription(text: String, isFinal: Bool) {
+    guard isVoiceActive else { return }
+    guard !isEDITHSpeaking else { return }
+    let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return }
+
+    // Update real-time transcription on UI
+    userTranscript = trimmed
+    state = .listening
+
+    // Silence endpointing timer: when user stops speaking for 1.1s, trigger AI response
+    silenceTimer?.invalidate()
+    silenceTimer = Timer.scheduledTimer(withTimeInterval: 1.1, repeats: false) { [weak self] _ in
+      Task { @MainActor [weak self] in
+        guard let self = self else { return }
+        self.silenceTimer = nil
+        guard self.isVoiceActive && !self.isEDITHSpeaking else { return }
+        let utterance = self.userTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !utterance.isEmpty {
+          await self.processEDITHQuery(utterance)
+        }
+      }
+    }
+
+    if isFinal {
+      silenceTimer?.invalidate()
+      silenceTimer = nil
+      Task {
+        guard self.isVoiceActive && !self.isEDITHSpeaking else { return }
+        let utterance = self.userTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !utterance.isEmpty {
+          await self.processEDITHQuery(utterance)
+        }
+      }
+    }
+  }
+
+  private func isVisualQuery(_ query: String) -> Bool {
+    // Unconditionally connect EDITH to vision so she has full context at all times.
+    return true
+  }
+
+  /// Detects if the user is asking EDITH to DO something via Agent Zero
+  /// (vs just asking a question that Thor LLM can answer).
+  private func isAgentTask(_ query: String) -> Bool {
+    let lower = query.lowercased()
+    let agentKeywords = [
+      "search for", "look up", "find me", "open ", "run ", "execute",
+      "send ", "download", "install", "create ", "make ", "write ",
+      "delete ", "move ", "copy ", "rename", "schedule", "remind",
+      "set ", "update ", "browse", "go to", "navigate", "check ",
+      "monitor", "track", "deploy", "restart", "stop ", "start ",
+      "turn on", "turn off", "list ", "show me the", "get me the",
+      "pull up", "open nexus", "agent zero", "on thor", "on the server",
+      "play ", "pause", "next", "previous", "media vault"
+    ]
+    return agentKeywords.contains { lower.contains($0) }
+  }
+
+  // MARK: - Multimodal AI & Spoken Response
+
+  public func askEDITHDirectly(question: String) async {
+    userTranscript = question
+    await processEDITHQuery(question)
+  }
+
+  private func processEDITHQuery(_ query: String) async {
+    guard isVoiceActive else { return }
+    guard !isQueryInFlight else { return }
+    isQueryInFlight = true
+    state = .thinking
+    userTranscript = query
+
+    let needsVision = isVisualQuery(query)
+    let needsAgent = isAgentTask(query)
+    NSLog("[EDITH] Processing: '%@' (vision: %@, agent: %@)", query, needsVision ? "YES" : "NO", needsAgent ? "YES" : "NO")
+
+    var frameImage: UIImage? = nil
+    var visionContext: String = ""
+
+    // Grab visual frame if relevant
+    if needsVision {
+      frameImage = getVisualFrame?()
+      if frameImage == nil && CustomGlassesManager.shared.state == .connected {
+        let previousImage = CustomGlassesManager.shared.latestCapturedImage
+        CustomGlassesManager.shared.triggerAIPhotoCapture()
+        for _ in 0..<16 {
+          try? await Task.sleep(nanoseconds: 100_000_000)
+          if let fresh = CustomGlassesManager.shared.latestCapturedImage, fresh !== previousImage {
+            frameImage = fresh
+            NSLog("[EDITH] Captured fresh photo from glasses (%dx%d)", Int(fresh.size.width), Int(fresh.size.height))
+            break
+          }
+        }
+      }
+      if frameImage == nil {
+        frameImage = CustomGlassesManager.shared.latestCapturedImage
+      }
+      visionContext = ThorVisionClient.shared.lastResult?.summaryText ?? ThorVisionClient.shared.liveSummary
+    }
+
+    // Maintain multi-turn conversation memory (up to 12 turns)
+    conversationHistory.append(["role": "user", "content": query])
+    if conversationHistory.count > 12 {
+      conversationHistory.removeFirst(2)
+    }
+
+    do {
+      var answer: String
+      var directAudio: Data? = nil
+
+      if needsAgent {
+        // --- Agent Zero path: full autonomous execution with Nexus/VPS/Thor/web access ---
+        NSLog("[EDITH] Routing to Agent Zero for autonomous execution")
+        answer = await AgentZeroClient.shared.dispatch(
+          task: query,
+          visionContext: visionContext.isEmpty ? nil : visionContext,
+          conversationHistory: conversationHistory
+        )
+      } else {
+        // --- Thor LLM path: fast Q&A with vision context via Qwen/LLM ---
+        (answer, directAudio) = try await ThorVisionClient.shared.askThorConversationWithAudio(
+          messages: conversationHistory,
+          image: frameImage
+        )
+      }
+
+      self.edithResponse = answer
+      self.lastSpokenText = answer
+      conversationHistory.append(["role": "assistant", "content": answer])
+      NSLog("[EDITH] Response (%@): %@", needsAgent ? "AgentZero" : "ThorLLM", answer)
+
+      if let audio = directAudio, !audio.isEmpty {
+        playDirectThorAudio(audio, fallbackText: answer)
+      } else {
+        speak(text: answer)
+      }
+    } catch {
+      NSLog("[EDITH] AI error: %@, using fallback", error.localizedDescription)
+      let fallback: String
+      if !visionContext.isEmpty {
+        fallback = "Based on my sensor telemetry, I observe: \(visionContext), sir."
+      } else {
+        fallback = "At your service, sir. Thor, Agent Zero, and Project Nexus systems are standing by."
+      }
+      self.edithResponse = fallback
+      conversationHistory.append(["role": "assistant", "content": fallback])
+      speak(text: fallback)
+    }
+
+    isQueryInFlight = false
+  }
+
+  private func formatConversationHistory() -> String {
+    guard !conversationHistory.isEmpty else { return "None." }
+    return conversationHistory.map { "\($0["role"] == "user" ? "User" : "EDITH"): \($0["content"] ?? "")" }
+      .joined(separator: "\n")
+  }
+
+  // MARK: - Text-To-Speech (Thor Qwen3-TTS / Piper Voice + Local Neural Fallback)
+
+  public func speak(text: String) {
+    guard !text.isEmpty else { return }
+
+    if speechSynthesizer.isSpeaking {
+      speechSynthesizer.stopSpeaking(at: .immediate)
+    }
+    audioPlayer?.stop()
+
+    state = .speaking
+    isEDITHSpeaking = true
+
+    // End current recognition audio so mic does not record TTS
+    recognitionRequest?.endAudio()
+
+    Task {
+      do {
+        // 1. Try Thor Voice Server (Qwen3-TTS / Piper)
+        let audioData = try await ThorVisionClient.shared.fetchThorVoiceAudio(text: text)
+        await MainActor.run {
+          guard self.isVoiceActive else {
+            self.isEDITHSpeaking = false
+            self.state = .idle
+            return
+          }
+          do {
+            self.audioPlayer = try AVAudioPlayer(data: audioData)
+            self.audioPlayer?.delegate = self
+            self.audioPlayer?.play()
+            NSLog("[EDITH] Playing voice response via Thor Voice Server (Qwen3-TTS/Piper)")
+          } catch {
+            self.speakWithLocalNeuralVoice(text: text)
+          }
+        }
+      } catch {
+        // 2. Immediate local fallback: iOS British Neural Voice
+        await MainActor.run {
+          guard self.isVoiceActive else {
+            self.isEDITHSpeaking = false
+            self.state = .idle
+            return
+          }
+          self.speakWithLocalNeuralVoice(text: text)
+        }
+      }
+    }
+  }
+
+  private func playDirectThorAudio(_ audioData: Data, fallbackText: String) {
+    guard isVoiceActive else { return }
+
+    if speechSynthesizer.isSpeaking {
+      speechSynthesizer.stopSpeaking(at: .immediate)
+    }
+    audioPlayer?.stop()
+
+    state = .speaking
+    isEDITHSpeaking = true
+    recognitionRequest?.endAudio()
+
+    do {
+      self.audioPlayer = try AVAudioPlayer(data: audioData)
+      self.audioPlayer?.delegate = self
+      self.audioPlayer?.play()
+      NSLog("[EDITH] Playing pre-synthesized sub-second audio directly from Thor")
+    } catch {
+      NSLog("[EDITH] Audio playback error: %@, falling back to neural voice", error.localizedDescription)
+      speakWithLocalNeuralVoice(text: fallbackText)
+    }
+  }
+
+  private func speakWithLocalNeuralVoice(text: String) {
+    let utterance = AVSpeechUtterance(string: text)
+    if let britishVoice = AVSpeechSynthesisVoice(language: "en-GB") {
+      utterance.voice = britishVoice
+    } else {
+      utterance.voice = AVSpeechSynthesisVoice(language: "en-US")
+    }
+    utterance.rate = 0.52
+    utterance.pitchMultiplier = 1.02
+    utterance.volume = 1.0
+    speechSynthesizer.speak(utterance)
+  }
+
+  public func interrupt() {
+    if speechSynthesizer.isSpeaking {
+      speechSynthesizer.stopSpeaking(at: .immediate)
+    }
+    audioPlayer?.stop()
+    isEDITHSpeaking = false
+    state = isVoiceActive ? .listening : .idle
+  }
+}
+
+// MARK: - AVSpeechSynthesizerDelegate
+
+extension EDITHVoiceAssistant: AVSpeechSynthesizerDelegate {
+  nonisolated public func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didStart utterance: AVSpeechUtterance) {
+    Task { @MainActor in
+      self.state = .speaking
+      self.isEDITHSpeaking = true
+    }
+  }
+
+  nonisolated public func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
+    Task { @MainActor in
+      self.isEDITHSpeaking = false
+
+      guard self.isVoiceActive else {
+        self.state = .idle
+        return
+      }
+
+      self.state = .listening
+      self.userTranscript = ""
+
+      // Restart clean recognition session ready for the user's next spoken sentence
+      try? self.restartListeningTask()
+    }
+  }
+
+  nonisolated public func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) {
+    Task { @MainActor in
+      self.isEDITHSpeaking = false
+      guard self.isVoiceActive else {
+        self.state = .idle
+        return
+      }
+
+      self.state = .listening
+      self.userTranscript = ""
+      try? self.restartListeningTask()
+    }
+  }
+}
+
+// MARK: - AVAudioPlayerDelegate (Thor Voice Audio)
+
+extension EDITHVoiceAssistant: AVAudioPlayerDelegate {
+  nonisolated public func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
+    Task { @MainActor in
+      self.isEDITHSpeaking = false
+
+      guard self.isVoiceActive else {
+        self.state = .idle
+        return
+      }
+
+      self.state = .listening
+      self.userTranscript = ""
+
+      // Resume continuous listening for user's next question
+      try? self.restartListeningTask()
+    }
+  }
+
+  nonisolated public func audioPlayerDecodeErrorDidOccur(_ player: AVAudioPlayer, error: Error?) {
+    Task { @MainActor in
+      self.isEDITHSpeaking = false
+      guard self.isVoiceActive else {
+        self.state = .idle
+        return
+      }
+      self.state = .listening
+      self.userTranscript = ""
+      try? self.restartListeningTask()
+    }
+  }
+}

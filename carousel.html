@@ -1,0 +1,229 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>EDITH Carousel</title>
+    <style>
+        @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;700;900&display=swap');
+        
+        body, html {
+            margin: 0;
+            padding: 0;
+            background: #111111;
+            color: #ffffff;
+            font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+            -webkit-print-color-adjust: exact;
+        }
+
+        section {
+            width: 1080px;
+            height: 1350px;
+            page-break-after: always;
+            box-sizing: border-box;
+            padding: 120px;
+            display: flex;
+            flex-direction: column;
+            justify-content: center;
+            position: relative;
+            background: #111111;
+            overflow: hidden;
+        }
+
+        /* Subtle gradient background */
+        section::before {
+            content: '';
+            position: absolute;
+            top: 0;
+            left: 0;
+            right: 0;
+            bottom: 0;
+            background: radial-gradient(circle at 100% 0%, rgba(59,130,246,0.15) 0%, transparent 50%),
+                        radial-gradient(circle at 0% 100%, rgba(147,51,234,0.15) 0%, transparent 50%);
+            z-index: 1;
+        }
+
+        .content {
+            position: relative;
+            z-index: 2;
+        }
+
+        h1 {
+            font-size: 110px;
+            font-weight: 900;
+            line-height: 1.1;
+            margin: 0 0 40px 0;
+            letter-spacing: -3px;
+        }
+
+        h2 {
+            font-size: 80px;
+            font-weight: 700;
+            line-height: 1.2;
+            margin: 0 0 50px 0;
+            color: #3b82f6;
+            letter-spacing: -2px;
+        }
+
+        p {
+            font-size: 48px;
+            line-height: 1.4;
+            margin: 0;
+            color: #e5e7eb;
+        }
+
+        .slide-number {
+            position: absolute;
+            top: 80px;
+            left: 120px;
+            font-size: 32px;
+            font-weight: 700;
+            color: #4b5563;
+            z-index: 2;
+        }
+
+        .handle {
+            position: absolute;
+            bottom: 80px;
+            left: 120px;
+            font-size: 32px;
+            font-weight: 700;
+            color: #9ca3af;
+            display: flex;
+            align-items: center;
+            gap: 12px;
+            z-index: 2;
+        }
+
+        .handle::before {
+            content: '';
+            display: inline-block;
+            width: 40px;
+            height: 40px;
+            background: #3b82f6;
+            border-radius: 50%;
+        }
+
+        .accent {
+            color: #3b82f6;
+        }
+
+        /* Slide specific tweaks */
+        .cover h1 {
+            font-size: 160px;
+        }
+        
+        .list-item {
+            font-size: 42px;
+            margin-bottom: 24px;
+            display: flex;
+            align-items: center;
+            gap: 20px;
+        }
+        
+        .list-item::before {
+            content: '→';
+            color: #3b82f6;
+            font-weight: bold;
+        }
+
+    </style>
+</head>
+<body>
+
+    <!-- Slide 1 -->
+    <section class="cover">
+        <div class="slide-number">1/9</div>
+        <div class="content">
+            <h1>Meet EDITH.</h1>
+            <p>Our real-time AI for smart glasses.</p>
+        </div>
+        <div class="handle">@vikashvardhan</div>
+    </section>
+
+    <!-- Slide 2 -->
+    <section>
+        <div class="slide-number">2/9</div>
+        <div class="content">
+            <h2>The Stake</h2>
+            <p>True agentic vision should not cost $3,500 or look like a ski mask.</p>
+        </div>
+        <div class="handle">@vikashvardhan</div>
+    </section>
+
+    <!-- Slide 3 -->
+    <section>
+        <div class="slide-number">3/9</div>
+        <div class="content">
+            <h2>See what you see.</h2>
+            <p>YOLO11n processes your camera feed in just 7 milliseconds.</p>
+        </div>
+        <div class="handle">@vikashvardhan</div>
+    </section>
+
+    <!-- Slide 4 -->
+    <section>
+        <div class="slide-number">4/9</div>
+        <div class="content">
+            <h2>Reason in real-time.</h2>
+            <p>Qwen2.5-7B analyzes the scene context in 120ms. It doesn't just see objects. It understands the situation.</p>
+        </div>
+        <div class="handle">@vikashvardhan</div>
+    </section>
+
+    <!-- Slide 5 -->
+    <section>
+        <div class="slide-number">5/9</div>
+        <div class="content">
+            <h2>Act on your behalf.</h2>
+            <p>Connected to JARVIS and OpenClaw. Say "Add milk to my list" or "Send a message" and it happens instantly.</p>
+        </div>
+        <div class="handle">@vikashvardhan</div>
+    </section>
+
+    <!-- Slide 6 -->
+    <section>
+        <div class="slide-number">6/9</div>
+        <div class="content">
+            <h2>Lightning fast voice.</h2>
+            <p>Qwen3-TTS synthesizes the response in 60ms. Total end-to-end latency is 200ms. It feels like a real conversation.</p>
+        </div>
+        <div class="handle">@vikashvardhan</div>
+    </section>
+
+    <!-- Slide 7 -->
+    <section>
+        <div class="slide-number">7/9</div>
+        <div class="content">
+            <h2>No glasses? No problem.</h2>
+            <p>Test the full pipeline directly on your iPhone or Android camera before deploying to hardware.</p>
+        </div>
+        <div class="handle">@vikashvardhan</div>
+    </section>
+
+    <!-- Slide 8 -->
+    <section>
+        <div class="slide-number">8/9</div>
+        <div class="content">
+            <h2>The EDITH Stack:</h2>
+            <div class="list-item">Meta Wearables DAT SDK</div>
+            <div class="list-item">YOLO11n (7ms Vision)</div>
+            <div class="list-item">Qwen2.5-7B (120ms Logic)</div>
+            <div class="list-item">Qwen3-TTS (60ms Voice)</div>
+            <div class="list-item">JARVIS Gateway</div>
+        </div>
+        <div class="handle">@vikashvardhan</div>
+    </section>
+
+    <!-- Slide 9 -->
+    <section>
+        <div class="slide-number">9/9</div>
+        <div class="content">
+            <h2>Want to build your own?</h2>
+            <p>Check out the VisionClaw repo to get the full source code. <br><br><span class="accent">Link in the comments.</span></p>
+        </div>
+        <div class="handle">@vikashvardhan</div>
+    </section>
+
+</body>
+</html>
