@@ -55,8 +55,10 @@ class ModelRegistry:
         self.yolo_model = None
         self.locate_model = None
         self.locate_processor = None
+        self.locate_tokenizer = None
         self.locate_failed = False
         self.device = "cuda" if torch and torch.cuda.is_available() else "cpu"
+        self.locate_dtype = torch.bfloat16 if torch else None
 
     def get_yolo(self):
         if self.yolo_model is None and YOLO_AVAILABLE:
@@ -78,15 +80,15 @@ class ModelRegistry:
         if self.locate_model is None and TORCH_AVAILABLE:
             logger.info("🚀 Loading NVIDIA LocateAnything-3B (first grounding request)...")
             try:
-                from transformers import AutoModel, AutoProcessor
+                from transformers import AutoModel, AutoProcessor, AutoTokenizer
                 name = "nvidia/LocateAnything-3B"
-                # The repo's auto_map exposes AutoModel only; AutoModelForCausalLM
-                # raises "Unrecognized configuration class" for this config.
+                # Loaded as the model card prescribes: auto_map exposes AutoModel
+                # only, and generate() wants the tokenizer handed to it.
+                self.locate_tokenizer = AutoTokenizer.from_pretrained(name, trust_remote_code=True)
                 self.locate_processor = AutoProcessor.from_pretrained(name, trust_remote_code=True)
                 self.locate_model = AutoModel.from_pretrained(
-                    name, trust_remote_code=True, device_map=self.device,
-                    torch_dtype=torch.float16,
-                )
+                    name, trust_remote_code=True, torch_dtype=self.locate_dtype,
+                ).to(self.device).eval()
                 logger.info("✓ LocateAnything-3B ready")
             except Exception as e:
                 logger.warning(f"LocateAnything-3B unavailable ({e}); grounding falls back to YOLO")
@@ -159,42 +161,86 @@ def run_yolo_detect(image_cv: np.ndarray, conf_threshold: float = 0.4) -> Tuple[
 # TARGETED GROUNDING (NVIDIA LocateAnything-3B) — explicit requests only
 # ════════════════════════════════════════════════════════════════════════════════
 
-def run_locate_anything(image_cv: np.ndarray, prompt: str) -> Tuple[List[Dict], np.ndarray, float]:
+def run_locate_anything(image_cv: np.ndarray, prompt: str) -> Tuple[List[Dict], np.ndarray, float, str]:
     """Open-vocabulary grounding for 'find the X' style questions.
 
     Seconds per frame, so this must never be reached from the ambient stream.
     Falls back to YOLO whenever the model is missing or inference fails.
+
+    Returns the name of the model that actually produced the result, so a
+    fallback cannot be reported as a successful grounding.
     """
+    def _fallback():
+        dets, ann, ms = run_yolo_detect(image_cv)
+        return dets, ann, ms, "yolo-ambient"
+
     model, processor = models.get_locate_anything()
     if model is None:
-        return run_yolo_detect(image_cv)
+        return _fallback()
 
     start = time.time()
     try:
         from PIL import Image
         pil = Image.fromarray(cv2.cvtColor(image_cv, cv2.COLOR_BGR2RGB))
-        inputs = processor(text=prompt, images=pil, return_tensors="pt").to(models.device)
+
+        # Call shape is dictated by the model card: chat template, then
+        # process_vision_info, then explicit generate kwargs. The processor
+        # returns None if handed a bare image or an unwrapped prompt.
+        # Single-instance phrasing from the model card. "Find my keys" means one
+        # object; the "all the instances" prompt invites the model to keep
+        # emitting near-duplicate boxes of the same thing until it runs out of
+        # tokens.
+        messages = [{"role": "user", "content": [
+            {"type": "image", "image": pil},
+            {"type": "text", "text":
+                f"Locate a single instance that matches the following description: {prompt}."},
+        ]}]
+        chat = processor.py_apply_chat_template(
+            messages, tokenize=False, add_generation_prompt=True
+        )
+        imgs, vids = processor.process_vision_info(messages)
+        inputs = processor(
+            text=[chat], images=imgs, videos=vids, return_tensors="pt"
+        ).to(models.device)
+
         with torch.no_grad():
-            out = model.generate(**inputs, max_new_tokens=128)
-        text = processor.batch_decode(out, skip_special_tokens=True)[0]
+            response = model.generate(
+                pixel_values=inputs["pixel_values"].to(models.locate_dtype),
+                input_ids=inputs["input_ids"],
+                attention_mask=inputs["attention_mask"],
+                image_grid_hws=inputs.get("image_grid_hws", None),
+                tokenizer=models.locate_tokenizer,
+                max_new_tokens=256,
+                use_cache=True,
+                generation_mode="hybrid",
+                # Sampling settings from the model card. Greedy decoding sent it
+                # into a loop that re-emitted the same box ~85 times.
+                do_sample=True,
+                temperature=0.7,
+                top_p=0.9,
+                repetition_penalty=1.1,
+                verbose=False,
+            )
+        text = response[0] if isinstance(response, tuple) else response
+        if isinstance(text, list):
+            text = text[0]
+        text = str(text)
     except Exception as e:
         logger.warning(f"LocateAnything inference failed ({e}); using YOLO for this frame")
-        return run_yolo_detect(image_cv)
+        return _fallback()
 
     elapsed = (time.time() - start) * 1000
     annotated = image_cv.copy()
     detections = []
 
-    # Model emits bbox coordinates inline; pull the first 4 numbers out.
+    # The model emits <box><x1><y1><x2><y2></box> with each coordinate
+    # normalised to 0-1000, per the model card's parse_boxes helper.
     import re
-    nums = re.findall(r"-?\d+\.?\d*", text)
-    if len(nums) >= 4:
-        x1, y1, x2, y2 = (float(n) for n in nums[:4])
-        h, w = image_cv.shape[:2]
-        # Normalised coordinates come back in 0-1; scale them to pixels.
-        if max(x1, y1, x2, y2) <= 1.0:
-            x1, x2 = x1 * w, x2 * w
-            y1, y2 = y1 * h, y2 * h
+    h, w = image_cv.shape[:2]
+    for m in re.finditer(r"<box><(\d+)><(\d+)><(\d+)><(\d+)></box>", text):
+        x1, y1, x2, y2 = (int(g) for g in m.groups())
+        x1, x2 = x1 / 1000 * w, x2 / 1000 * w
+        y1, y2 = y1 / 1000 * h, y2 / 1000 * h
         detections.append({
             "label": prompt[:60],
             "confidence": 0.9,
@@ -202,9 +248,11 @@ def run_locate_anything(image_cv: np.ndarray, prompt: str) -> Tuple[List[Dict], 
             "target_match": True,
         })
         cv2.rectangle(annotated, (int(x1), int(y1)), (int(x2), int(y2)), (0, 0, 255), 3)
-        cv2.putText(annotated, "LOCATED", (int(x1), int(y1) - 12),
+        cv2.putText(annotated, "LOCATED", (int(x1), max(int(y1) - 12, 12)),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 255), 2)
-    else:
+
+    if not detections:
+        # Nothing matched; keep the raw answer so the caller can still speak it.
         detections.append({
             "label": prompt[:60],
             "confidence": 0.0,
@@ -213,7 +261,7 @@ def run_locate_anything(image_cv: np.ndarray, prompt: str) -> Tuple[List[Dict], 
         })
 
     logger.info(f"✓ LocateAnything grounded '{prompt[:40]}' in {elapsed:.0f}ms")
-    return detections, annotated, elapsed
+    return detections, annotated, elapsed, "locate-anything-3b"
 
 
 # ════════════════════════════════════════════════════════════════════════════════
@@ -279,8 +327,9 @@ async def analyze_vision(req: VisionAnalyzeRequest, background_tasks: Background
                            and req.prompt.strip() != "")
 
         if wants_grounding:
-            detections, annotated, latency = run_locate_anything(image_cv, req.prompt.strip())
-            model_used = "locate-anything-3b" if not models.locate_failed else "yolo-ambient"
+            detections, annotated, latency, model_used = run_locate_anything(
+                image_cv, req.prompt.strip()
+            )
             route_taken = "locate-grounding"
         else:
             detections, annotated, latency = run_yolo_detect(image_cv, req.conf_threshold)

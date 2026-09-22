@@ -226,7 +226,12 @@ public class ThorVisionClient: ObservableObject {
     do {
       return try await performAnalyze(host: primaryHost, base64String: base64String, returnAnnotated: returnAnnotated, rawImage: image, targetPrompt: targetPrompt)
     } catch {
-      let fallbackHost = (primaryHost.contains("192.168.0.152")) ? Secrets.thorVisionTailscaleHost : Secrets.thorVisionHost
+      // Off the home network the .local name will not resolve, so fall back to
+      // Tailscale. Keyed on the Tailscale host itself rather than on whatever
+      // the LAN address happens to be today, which drifts with DHCP.
+      let fallbackHost = (primaryHost == Secrets.thorVisionTailscaleHost)
+        ? Secrets.thorVisionHost
+        : Secrets.thorVisionTailscaleHost
       if fallbackHost != primaryHost {
         NSLog("[ThorVision] Primary host %@ error (%@), trying fallback host: %@", primaryHost, error.localizedDescription, fallbackHost)
         return try await performAnalyze(host: fallbackHost, base64String: base64String, returnAnnotated: returnAnnotated, rawImage: image, targetPrompt: targetPrompt)
@@ -427,7 +432,12 @@ public class ThorVisionClient: ObservableObject {
     do {
       return try await performThorChatWithAudio(host: primaryHost, payload: payload)
     } catch {
-      let fallbackHost = (primaryHost.contains("192.168.0.152")) ? Secrets.thorVisionTailscaleHost : Secrets.thorVisionHost
+      // Off the home network the .local name will not resolve, so fall back to
+      // Tailscale. Keyed on the Tailscale host itself rather than on whatever
+      // the LAN address happens to be today, which drifts with DHCP.
+      let fallbackHost = (primaryHost == Secrets.thorVisionTailscaleHost)
+        ? Secrets.thorVisionHost
+        : Secrets.thorVisionTailscaleHost
       if fallbackHost != primaryHost {
         NSLog("[ThorVision] Primary host %@ chat error (%@), trying fallback host: %@", primaryHost, error.localizedDescription, fallbackHost)
         return try await performThorChatWithAudio(host: fallbackHost, payload: payload)
