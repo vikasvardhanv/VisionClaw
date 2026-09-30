@@ -316,6 +316,20 @@ public class EDITHVoiceAssistant: NSObject, ObservableObject {
     return hasVerb && hasNoun
   }
 
+  /// True when the user asks how things in the frame relate to each other,
+  /// e.g. "what is happening", "describe the scene", "what is on the table".
+  /// This is the only path that reaches the scene-graph model.
+  private func isRelationQuery(_ query: String) -> Bool {
+    let lower = query.lowercased()
+    let phrases = [
+      "what is happening", "what's happening", "what is going on", "what's going on",
+      "describe the scene", "describe what", "relation", "related",
+      "how are they", "what is on", "what's on", "who is holding", "what is holding",
+      "scene graph", "context",
+    ]
+    return phrases.contains { lower.contains($0) }
+  }
+
   /// Strips the question scaffolding so only the target object is sent for
   /// grounding: "what do you find in the picture, my keys" -> "my keys".
   private func groundingTarget(from query: String) -> String {
@@ -403,7 +417,19 @@ public class EDITHVoiceAssistant: NSObject, ObservableObject {
       var answer: String
       var directAudio: Data? = nil
 
-      if isLocateQuery(query), let frame = frameImage {
+      if isRelationQuery(query), let frame = frameImage {
+        // --- Scene-graph path: SAM + RelateAnything, one shot ---
+        NSLog("[EDITH] Routing to RelateAnything for scene relations")
+        let scene = try await ThorVisionClient.shared.analyze(
+          image: frame, returnAnnotated: true, wantsRelations: true
+        )
+        if scene.relations.isEmpty {
+          answer = scene.summaryText
+        } else {
+          let spoken = scene.relations.prefix(3).map(\.phrase).joined(separator: ", and ")
+          answer = "I can see \(spoken)."
+        }
+      } else if isLocateQuery(query), let frame = frameImage {
         // --- Grounding path: the only route that reaches LocateAnything ---
         let target = groundingTarget(from: query)
         NSLog("[EDITH] Routing to LocateAnything for target '%@'", target)

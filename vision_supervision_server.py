@@ -399,13 +399,37 @@ def run_relate_anything(image_cv: np.ndarray, top_k: int = 8):
     elapsed = (time.time() - start) * 1000
     sy, sx = image_cv.shape[0] / rgb.shape[0], image_cv.shape[1] / rgb.shape[1]
 
+    # SAM masks carry no class, so relations would read "region_3 holding
+    # region_10". YOLO already labels boxes in ~14ms, so borrow its names by
+    # best overlap and fall back to "object" for regions YOLO does not know.
+    yolo_dets, _, _ = run_yolo_detect(image_cv, 0.25)
+
+    def _iou(a, b):
+        ix1, iy1 = max(a[0], b[0]), max(a[1], b[1])
+        ix2, iy2 = min(a[2], b[2]), min(a[3], b[3])
+        iw, ih = max(0.0, ix2 - ix1), max(0.0, iy2 - iy1)
+        inter = iw * ih
+        if inter <= 0:
+            return 0.0
+        area_a = max(0.0, a[2] - a[0]) * max(0.0, a[3] - a[1])
+        area_b = max(0.0, b[2] - b[0]) * max(0.0, b[3] - b[1])
+        union = area_a + area_b - inter
+        return inter / union if union > 0 else 0.0
+
     detections = []
     for i, m in enumerate(masks):
         x, y, bw, bh = m["bbox"]  # SAM emits XYWH
+        box = [float(x * sx), float(y * sy), float((x + bw) * sx), float((y + bh) * sy)]
+        label, best = "object", 0.35  # below this an overlap is not the same thing
+        for yd in yolo_dets:
+            score = _iou(box, yd["bbox"])
+            if score > best:
+                label, best = yd["label"], score
         detections.append({
-            "label": f"region_{i}",
+            "label": label,
+            "region": i,
             "confidence": float(m.get("predicted_iou", 0.0)),
-            "bbox": [float(x * sx), float(y * sy), float((x + bw) * sx), float((y + bh) * sy)],
+            "bbox": box,
         })
 
     annotated = image_cv.copy()
@@ -415,7 +439,13 @@ def run_relate_anything(image_cv: np.ndarray, top_k: int = 8):
         if not (0 <= s_i < len(detections) and 0 <= o_i < len(detections)):
             continue
         predicate = relation_classes[r_i] if r_i < len(relation_classes) else f"rel_{r_i}"
-        relations.append({"subject": s_i, "object": o_i, "predicate": predicate})
+        relations.append({
+            "subject": s_i,
+            "object": o_i,
+            "predicate": predicate,
+            "subject_label": detections[s_i]["label"],
+            "object_label": detections[o_i]["label"],
+        })
 
         sb, ob = detections[s_i]["bbox"], detections[o_i]["bbox"]
         cv2.rectangle(annotated, (int(sb[0]), int(sb[1])), (int(sb[2]), int(sb[3])), (0, 0, 255), 2)
@@ -521,10 +551,16 @@ async def analyze_vision(req: VisionAnalyzeRequest, background_tasks: Background
             }
 
         if relations:
-            phrases = [
-                f"{detections[r['subject']]['label']} {r['predicate']} {detections[r['object']]['label']}"
-                for r in relations[:3]
-            ]
+            # RAM often emits the same pair under several predicates, so dedupe
+            # on the spoken phrase rather than the raw triplet.
+            phrases, seen = [], set()
+            for r in relations:
+                phrase = f"{r['subject_label']} {r['predicate']} {r['object_label']}"
+                if phrase not in seen:
+                    seen.add(phrase)
+                    phrases.append(phrase)
+                if len(phrases) == 3:
+                    break
             vault_item = {"scene_summary": "; ".join(phrases)}
 
         return {

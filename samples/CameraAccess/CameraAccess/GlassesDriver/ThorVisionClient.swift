@@ -60,8 +60,29 @@ public struct ThorVaultItem: Codable {
   }
 }
 
+/// One edge of the scene graph: two things and how they relate.
+public struct ThorRelation: Codable {
+  public let subjectLabel: String
+  public let objectLabel: String
+  public let predicate: String
+  public let subject: Int
+  public let object: Int
+
+  enum CodingKeys: String, CodingKey {
+    case subjectLabel = "subject_label"
+    case objectLabel = "object_label"
+    case predicate
+    case subject
+    case object
+  }
+
+  /// "person holding cup"
+  public var phrase: String { "\(subjectLabel) \(predicate) \(objectLabel)" }
+}
+
 public struct ThorAnalysisResponse: Codable {
   public let detections: [ThorDetection]?
+  public let relations: [ThorRelation]?
   public let annotatedImageBase64: String?
   public let processingTimeMs: Double?
   public let latencyMs: Double?
@@ -71,6 +92,7 @@ public struct ThorAnalysisResponse: Codable {
 
   enum CodingKeys: String, CodingKey {
     case detections
+    case relations
     case annotatedImageBase64 = "annotated_image_base64"
     case processingTimeMs = "processing_time_ms"
     case latencyMs = "latency_ms"
@@ -82,6 +104,7 @@ public struct ThorAnalysisResponse: Codable {
 
 public struct ThorAnalysisResult {
   public let detections: [ThorDetection]
+  public let relations: [ThorRelation]
   public let annotatedImage: UIImage?
   public let rawImage: UIImage
   public let summaryText: String
@@ -210,7 +233,7 @@ public class ThorVisionClient: ObservableObject {
   }
 
   /// Sends a camera frame to Thor YOLOv8 + Supervision (or LocateAnything) for object detection & annotation
-  public func analyze(image: UIImage, returnAnnotated: Bool = true, targetPrompt: String? = nil) async throws -> ThorAnalysisResult {
+  public func analyze(image: UIImage, returnAnnotated: Bool = true, targetPrompt: String? = nil, wantsRelations: Bool = false) async throws -> ThorAnalysisResult {
     let inferenceImage = downsampledForInference(image, maxDimension: 640)
     guard let jpegData = inferenceImage.jpegData(compressionQuality: 0.5) else {
       throw NSError(domain: "ThorVision", code: 400, userInfo: [NSLocalizedDescriptionKey: "Failed to encode JPEG"])
@@ -224,7 +247,7 @@ public class ThorVisionClient: ObservableObject {
     let primaryHost = baseURL
 
     do {
-      return try await performAnalyze(host: primaryHost, base64String: base64String, returnAnnotated: returnAnnotated, rawImage: image, targetPrompt: targetPrompt)
+      return try await performAnalyze(host: primaryHost, base64String: base64String, returnAnnotated: returnAnnotated, rawImage: image, targetPrompt: targetPrompt, wantsRelations: wantsRelations)
     } catch {
       // Off the home network the .local name will not resolve, so fall back to
       // Tailscale. Keyed on the Tailscale host itself rather than on whatever
@@ -234,13 +257,13 @@ public class ThorVisionClient: ObservableObject {
         : Secrets.thorVisionTailscaleHost
       if fallbackHost != primaryHost {
         NSLog("[ThorVision] Primary host %@ error (%@), trying fallback host: %@", primaryHost, error.localizedDescription, fallbackHost)
-        return try await performAnalyze(host: fallbackHost, base64String: base64String, returnAnnotated: returnAnnotated, rawImage: image, targetPrompt: targetPrompt)
+        return try await performAnalyze(host: fallbackHost, base64String: base64String, returnAnnotated: returnAnnotated, rawImage: image, targetPrompt: targetPrompt, wantsRelations: wantsRelations)
       }
       throw error
     }
   }
 
-  private func performAnalyze(host: String, base64String: String, returnAnnotated: Bool, rawImage: UIImage, targetPrompt: String?) async throws -> ThorAnalysisResult {
+  private func performAnalyze(host: String, base64String: String, returnAnnotated: Bool, rawImage: UIImage, targetPrompt: String?, wantsRelations: Bool = false) async throws -> ThorAnalysisResult {
     guard let url = URL(string: "\(host)/v1/vision/analyze") else {
       throw NSError(domain: "ThorVision", code: 400, userInfo: [NSLocalizedDescriptionKey: "Invalid Thor URL: \(host)"])
     }
@@ -254,7 +277,7 @@ public class ThorVisionClient: ObservableObject {
     // only case that reaches LocateAnything. The scan stream passes none, so it
     // always stays on YOLO.
     let prompt = targetPrompt?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-    let isGrounding = !prompt.isEmpty
+    let isGrounding = !prompt.isEmpty && !wantsRelations
 
     var payload: [String: Any] = [
       "image_base64": base64String,
@@ -262,8 +285,14 @@ public class ThorVisionClient: ObservableObject {
       "return_annotated": returnAnnotated,
       "return_crops": false,
       "model": isGrounding ? "locate-anything-3b" : "yolo-ambient",
-      "route": isGrounding ? "locate-grounding" : "fast-ambient"
+      "route": wantsRelations ? "relate-graph" : (isGrounding ? "locate-grounding" : "fast-ambient")
     ]
+
+    if wantsRelations {
+      // SAM segments the whole frame before the relation model runs; measured
+      // ~29s warm and ~47s cold on Thor.
+      request.timeoutInterval = 120
+    }
 
     if isGrounding {
       payload["prompt"] = prompt
@@ -311,11 +340,15 @@ public class ThorVisionClient: ObservableObject {
       self.frameHeight = Double(rawImage.size.height)
     }
 
+    let relations = decoded.relations ?? []
+
     let summary: String
-    if detections.isEmpty {
-      summary = "No objects detected in frame"
-    } else if let s = decoded.vaultItem?.sceneSummary, !s.isEmpty {
+    if let s = decoded.vaultItem?.sceneSummary, !s.isEmpty {
       summary = s
+    } else if !relations.isEmpty {
+      summary = relations.prefix(3).map(\.phrase).joined(separator: "; ")
+    } else if detections.isEmpty {
+      summary = "No objects detected in frame"
     } else {
       let labels = detections.map { "\($0.label) (\(Int($0.confidence * 100))%)" }
       summary = "Detected: " + labels.joined(separator: ", ")
@@ -323,6 +356,7 @@ public class ThorVisionClient: ObservableObject {
 
     let result = ThorAnalysisResult(
       detections: detections,
+      relations: relations,
       annotatedImage: annotatedImg,
       rawImage: rawImage,
       summaryText: summary,
