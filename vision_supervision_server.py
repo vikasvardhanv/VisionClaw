@@ -44,6 +44,10 @@ logging.basicConfig(
 )
 logger = logging.getLogger("vision-supervision")
 
+# RelateAnything is used from its git checkout, not pip: it ships a patched
+# segment_anything whose masks carry the feature vector RAM needs.
+RELATE_REPO = os.path.expanduser("~/RelateAnything")
+
 # ════════════════════════════════════════════════════════════════════════════════
 # MODEL REGISTRY (Lazy Load on First Request to Avoid Boot Overhead)
 # ════════════════════════════════════════════════════════════════════════════════
@@ -57,6 +61,11 @@ class ModelRegistry:
         self.locate_processor = None
         self.locate_tokenizer = None
         self.locate_failed = False
+        self.ram_generator = None
+        self.ram_predictor = None
+        self.ram_relation_classes = None
+        self.ram_dedupe = None
+        self.ram_failed = False
         self.device = "cuda" if torch and torch.cuda.is_available() else "cpu"
         self.locate_dtype = torch.bfloat16 if torch else None
 
@@ -95,6 +104,72 @@ class ModelRegistry:
                 self.locate_failed = True
                 self.locate_model = None
         return self.locate_model, self.locate_processor
+
+    def get_relate_anything(self):
+        """SAM + RelateAnything scene graph. Seconds per image, explicit route only.
+
+        Loaded from the repo checkout rather than a package: RelateAnything ships
+        a patched segment_anything that attaches a per-mask 'feat' vector, which
+        is what RAM consumes.
+        """
+        if self.ram_failed:
+            return None, None, None, None
+        if self.ram_predictor is None:
+            logger.info("🚀 Loading SAM + RelateAnything (first relation request)...")
+            try:
+                import sys
+                if RELATE_REPO not in sys.path:
+                    sys.path.insert(0, RELATE_REPO)
+                from segment_anything import build_sam, SamAutomaticMaskGenerator
+                from ram_train_eval import RamModel, RamPredictor
+                from utils import relation_classes, sort_and_deduplicate
+                from mmengine.config import Config
+
+                sam_ckpt = os.path.join(RELATE_REPO, "checkpoints", "sam_vit_h_4b8939.pth")
+                ram_ckpt = os.path.join(RELATE_REPO, "checkpoints", "ram_epoch12.pth")
+                for label, path in (("SAM", sam_ckpt), ("RAM", ram_ckpt)):
+                    if not os.path.exists(path):
+                        raise FileNotFoundError(f"{label} checkpoint missing at {path}")
+
+                sam = build_sam(checkpoint=sam_ckpt).to(self.device)
+                self.ram_generator = SamAutomaticMaskGenerator(sam)
+
+                # Model hyperparameters come from the upstream demo; they must
+                # match the checkpoint or load_state_dict fails.
+                cfg = Config(dict(
+                    model=dict(
+                        pretrained_model_name_or_path="bert-base-uncased",
+                        load_pretrained_weights=False,
+                        num_transformer_layer=2,
+                        input_feature_size=256,
+                        output_feature_size=768,
+                        cls_feature_size=512,
+                        num_relation_classes=56,
+                        pred_type="attention",
+                        loss_type="multi_label_ce",
+                    ),
+                    load_from=ram_ckpt,
+                ))
+
+                device = self.device
+
+                class _Predictor(RamPredictor):
+                    # Upstream __init__ builds a training dataset and dataloader;
+                    # inference needs neither.
+                    def __init__(self, config):
+                        self.config = config
+                        self.device = torch.device(device)
+                        self._build_model()
+
+                self.ram_predictor = _Predictor(cfg)
+                self.ram_relation_classes = relation_classes
+                self.ram_dedupe = sort_and_deduplicate
+                logger.info("✓ SAM + RelateAnything ready")
+            except Exception as e:
+                logger.warning(f"RelateAnything unavailable ({e}); relations disabled")
+                self.ram_failed = True
+                self.ram_predictor = None
+        return self.ram_generator, self.ram_predictor, self.ram_relation_classes, self.ram_dedupe
 
 models = ModelRegistry()
 
@@ -269,6 +344,76 @@ def run_locate_anything(image_cv: np.ndarray, prompt: str) -> Tuple[List[Dict], 
 
 
 # ════════════════════════════════════════════════════════════════════════════════
+# SCENE-GRAPH RELATIONS (SAM + RelateAnything) — explicit route only
+# ════════════════════════════════════════════════════════════════════════════════
+
+def run_relate_anything(image_cv: np.ndarray, top_k: int = 8):
+    """Pairwise semantic relations between everything SAM segments.
+
+    Returns (detections, relations, annotated, elapsed_ms, model_name). Each
+    relation names two detection indices and one of 56 predicates such as "on",
+    "in front of" or "holding".
+
+    SAM segments the whole frame before RAM runs, so this costs seconds and must
+    never be reached from the ambient stream.
+    """
+    generator, predictor, relation_classes, dedupe = models.get_relate_anything()
+    if predictor is None:
+        dets, ann, ms = run_yolo_detect(image_cv)
+        return dets, [], ann, ms, "yolo-ambient"
+
+    start = time.time()
+    try:
+        rgb = cv2.cvtColor(image_cv, cv2.COLOR_BGR2RGB)
+        # Upstream caps the long edge at 800px; SAM cost grows sharply beyond it.
+        h, w = rgb.shape[:2]
+        if max(h, w) > 800:
+            scale = 800 / max(h, w)
+            rgb = cv2.resize(rgb, (int(w * scale), int(h * scale)))
+
+        masks = dedupe(generator.generate(rgb))
+        if len(masks) < 2:
+            logger.info("RelateAnything: fewer than two masks, no pairs to relate")
+            return [], [], image_cv, (time.time() - start) * 1000, "relate-anything"
+
+        feats = [torch.Tensor(m["feat"]).unsqueeze(0).unsqueeze(0).to(models.device)
+                 for m in masks]
+        _, triplets = predictor.predict(torch.cat(feats, dim=1).to(models.device))
+    except Exception as e:
+        logger.warning(f"RelateAnything inference failed ({e}); using YOLO for this frame")
+        dets, ann, ms = run_yolo_detect(image_cv)
+        return dets, [], ann, ms, "yolo-ambient"
+
+    elapsed = (time.time() - start) * 1000
+    sy, sx = image_cv.shape[0] / rgb.shape[0], image_cv.shape[1] / rgb.shape[1]
+
+    detections = []
+    for i, m in enumerate(masks):
+        x, y, bw, bh = m["bbox"]  # SAM emits XYWH
+        detections.append({
+            "label": f"region_{i}",
+            "confidence": float(m.get("predicted_iou", 0.0)),
+            "bbox": [float(x * sx), float(y * sy), float((x + bw) * sx), float((y + bh) * sy)],
+        })
+
+    annotated = image_cv.copy()
+    relations = []
+    for t in triplets[:top_k]:
+        s_i, o_i, r_i = int(t[0]), int(t[1]), int(t[2])
+        if not (0 <= s_i < len(detections) and 0 <= o_i < len(detections)):
+            continue
+        predicate = relation_classes[r_i] if r_i < len(relation_classes) else f"rel_{r_i}"
+        relations.append({"subject": s_i, "object": o_i, "predicate": predicate})
+
+        sb, ob = detections[s_i]["bbox"], detections[o_i]["bbox"]
+        cv2.rectangle(annotated, (int(sb[0]), int(sb[1])), (int(sb[2]), int(sb[3])), (0, 0, 255), 2)
+        cv2.rectangle(annotated, (int(ob[0]), int(ob[1])), (int(ob[2]), int(ob[3])), (255, 0, 0), 2)
+
+    logger.info(f"✓ RelateAnything: {len(masks)} regions, {len(relations)} relations in {elapsed:.0f}ms")
+    return detections, relations, annotated, elapsed, "relate-anything"
+
+
+# ════════════════════════════════════════════════════════════════════════════════
 # FASTAPI SERVER (matches existing /v1/vision/analyze API)
 # ════════════════════════════════════════════════════════════════════════════════
 
@@ -287,6 +432,7 @@ class VisionAnalyzeRequest(BaseModel):
     route: Optional[str] = None  # "fast-ambient" or "locate-grounding"
     prompt: Optional[str] = None
     conf_threshold: float = 0.4
+    top_k: int = 8  # relate-graph only: how many relations to return
 
 @app.get("/health")
 async def health_check():
@@ -330,7 +476,13 @@ async def analyze_vision(req: VisionAnalyzeRequest, background_tasks: Background
                            and req.prompt is not None
                            and req.prompt.strip() != "")
 
-        if wants_grounding:
+        relations = []
+        if req.route == "relate-graph":
+            detections, relations, annotated, latency, model_used = run_relate_anything(
+                image_cv, top_k=req.top_k
+            )
+            route_taken = "relate-graph"
+        elif wants_grounding:
             detections, annotated, latency, model_used = run_locate_anything(
                 image_cv, req.prompt.strip()
             )
@@ -356,8 +508,16 @@ async def analyze_vision(req: VisionAnalyzeRequest, background_tasks: Background
                 "scene_summary": f"Detected: {', '.join(set(labels[:3]))}"
             }
 
+        if relations:
+            phrases = [
+                f"{detections[r['subject']]['label']} {r['predicate']} {detections[r['object']]['label']}"
+                for r in relations[:3]
+            ]
+            vault_item = {"scene_summary": "; ".join(phrases)}
+
         return {
             "detections": detections,
+            "relations": relations,
             "annotated_image_base64": annotated_b64,
             "processing_time_ms": processing_time,
             "latency_ms": latency,
