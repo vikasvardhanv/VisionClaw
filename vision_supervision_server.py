@@ -137,7 +137,11 @@ def run_yolo_detect(image_cv: np.ndarray, conf_threshold: float = 0.4) -> Tuple[
                     # Check if in center focus zone
                     bbox_center_x = (x1 + x2) / 2
                     bbox_center_y = (y1 + y2) / 2
-                    in_center = abs(bbox_center_x - center_x) < w * 0.25 and abs(bbox_center_y - center_y) < h * 0.25
+                    # bool(): numpy comparisons yield numpy.bool_, which FastAPI
+                    # cannot serialize - it made every frame containing a
+                    # detection fail with a 500 while empty frames looked fine.
+                    in_center = bool(abs(bbox_center_x - center_x) < w * 0.25
+                                     and abs(bbox_center_y - center_y) < h * 0.25)
 
                     detections.append({
                         "label": label,
