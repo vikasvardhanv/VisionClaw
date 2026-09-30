@@ -553,8 +553,16 @@ async def analyze_vision(req: VisionAnalyzeRequest, background_tasks: Background
         if relations:
             # RAM often emits the same pair under several predicates, so dedupe
             # on the spoken phrase rather than the raw triplet.
+            # Relations whose other side YOLO could not name read "person
+            # leaning on object", which tells the wearer nothing. Prefer pairs
+            # where both sides are named, keeping RAM's confidence order within
+            # each group.
+            ranked = sorted(
+                relations,
+                key=lambda r: (r["subject_label"] == "object") + (r["object_label"] == "object"),
+            )
             phrases, seen = [], set()
-            for r in relations:
+            for r in ranked:
                 phrase = f"{r['subject_label']} {r['predicate']} {r['object_label']}"
                 if phrase not in seen:
                     seen.add(phrase)
