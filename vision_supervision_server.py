@@ -161,6 +161,18 @@ class ModelRegistry:
                         self.device = torch.device(device)
                         self._build_model()
 
+                    def _build_model(self):
+                        self.model = RamModel(**self.config.model).to(self.device)
+                        state = torch.load(self.config.load_from, map_location=self.device)
+                        # Older transformers saved BERT's position_ids as a
+                        # persistent buffer; current versions do not register it,
+                        # so the checkpoint carries one key the model rejects. It
+                        # is a fixed arange, not a learned weight. Drop just that
+                        # key and keep strict loading so real mismatches surface.
+                        state.pop("model.embeddings.position_ids", None)
+                        self.model.load_state_dict(state)
+                        self.model.eval()
+
                 self.ram_predictor = _Predictor(cfg)
                 self.ram_relation_classes = relation_classes
                 self.ram_dedupe = sort_and_deduplicate
