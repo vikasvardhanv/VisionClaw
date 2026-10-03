@@ -164,23 +164,21 @@ public class ThorVisionClient: ObservableObject {
 
   private func setupNetworkMonitoring() {
     pathMonitor.pathUpdateHandler = { [weak self] path in
-      guard let self = self else { return }
-      let wasWifi = self.isWifi
       let isWifiNow = path.usesInterfaceType(.wifi)
       let isCellularNow = path.usesInterfaceType(.cellular)
       let isConnected = path.status == .satisfied
 
-      DispatchQueue.main.async {
+      Task { @MainActor [weak self] in
+        guard let self = self else { return }
+        let wasWifi = self.isWifi
         self.isWifi = isWifiNow
         self.isCellular = isCellularNow
         self.isConnectedToNetwork = isConnected
-      }
 
-      // If interface changed or disconnected, re-probe reachable hosts immediately
-      if wasWifi != isWifiNow || !isConnected {
-        NSLog("[ThorVision] Network changed (WiFi: %d -> %d, Cellular: %d). Invalidating active host.", wasWifi, isWifiNow, isCellularNow)
-        self.activeVerifiedHost = nil
-        Task {
+        // If interface changed or disconnected, re-probe reachable hosts immediately
+        if wasWifi != isWifiNow || !isConnected {
+          NSLog("[ThorVision] Network changed (WiFi: %d -> %d, Cellular: %d). Invalidating active host.", wasWifi, isWifiNow, isCellularNow)
+          self.activeVerifiedHost = nil
           await self.probeFastestHost()
         }
       }
@@ -195,6 +193,7 @@ public class ThorVisionClient: ObservableObject {
     lastProbedTime = now
 
     let hosts = self.candidateHosts
+    let session = self.session
     await withTaskGroup(of: String?.self) { group in
       for host in hosts {
         group.addTask {
@@ -202,7 +201,7 @@ public class ThorVisionClient: ObservableObject {
           var req = URLRequest(url: url)
           req.timeoutInterval = host.contains("192.168.") ? 1.2 : 2.5
           req.networkServiceType = .responsiveAV
-          if let (_, resp) = try? await self.session.data(for: req),
+          if let (_, resp) = try? await session.data(for: req),
              let http = resp as? HTTPURLResponse, http.statusCode == 200 {
             return host
           }
@@ -212,11 +211,9 @@ public class ThorVisionClient: ObservableObject {
 
       for await winner in group {
         if let reachable = winner {
-          await MainActor.run {
-            if self.activeVerifiedHost != reachable {
-              NSLog("[ThorVision] Fast probe selected reachable host: %@", reachable)
-              self.activeVerifiedHost = reachable
-            }
+          if self.activeVerifiedHost != reachable {
+            NSLog("[ThorVision] Fast probe selected reachable host: %@", reachable)
+            self.activeVerifiedHost = reachable
           }
           break
         }
