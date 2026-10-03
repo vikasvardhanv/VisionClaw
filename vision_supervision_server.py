@@ -1181,7 +1181,7 @@ async def chat_completions(payload: Dict[str, Any]):
         t_start = time.time()
 
         if ce and latest_user_text:
-            is_action, action_type, action_summary = ce.execute_chairman_intent(latest_user_text, current_frame=chat_frame)
+            is_action, action_type, action_summary = ce.execute_chairman_intent(latest_user_text, current_frame=chat_frame, history=clean_messages)
             if is_action:
                 action_taken = True
                 response_text = clean_speech_output(action_summary)
