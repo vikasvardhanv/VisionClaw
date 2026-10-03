@@ -135,10 +135,17 @@ public class ThorVisionClient: ObservableObject {
   private var lastProcessTime: Date = .distantPast
 
   private let session: URLSession
+  private let pathMonitor = NWPathMonitor()
+  private let monitorQueue = DispatchQueue(label: "ThorVision.PathMonitor")
+  @Published public var isCellular: Bool = false
+  @Published public var isWifi: Bool = false
+  @Published public var isConnectedToNetwork: Bool = true
+  private var activeVerifiedHost: String? = nil
+  private var lastProbedTime: Date = .distantPast
 
   private init() {
     let config = URLSessionConfiguration.default
-    config.timeoutIntervalForRequest = 20
+    config.timeoutIntervalForRequest = 10
     config.timeoutIntervalForResource = 20
     config.httpShouldUsePipelining = true
     config.httpMaximumConnectionsPerHost = 4
@@ -146,9 +153,74 @@ public class ThorVisionClient: ObservableObject {
     config.connectionProxyDictionary = [:]
     config.waitsForConnectivity = false
     self.session = URLSession(configuration: config)
+
+    setupNetworkMonitoring()
     triggerLocalNetworkPrivacyPrompt()
     Task {
+      await self.probeFastestHost()
       await self.fetchServerHealth()
+    }
+  }
+
+  private func setupNetworkMonitoring() {
+    pathMonitor.pathUpdateHandler = { [weak self] path in
+      guard let self = self else { return }
+      let wasWifi = self.isWifi
+      let isWifiNow = path.usesInterfaceType(.wifi)
+      let isCellularNow = path.usesInterfaceType(.cellular)
+      let isConnected = path.status == .satisfied
+
+      DispatchQueue.main.async {
+        self.isWifi = isWifiNow
+        self.isCellular = isCellularNow
+        self.isConnectedToNetwork = isConnected
+      }
+
+      // If interface changed or disconnected, re-probe reachable hosts immediately
+      if wasWifi != isWifiNow || !isConnected {
+        NSLog("[ThorVision] Network changed (WiFi: %d -> %d, Cellular: %d). Invalidating active host.", wasWifi, isWifiNow, isCellularNow)
+        self.activeVerifiedHost = nil
+        Task {
+          await self.probeFastestHost()
+        }
+      }
+    }
+    pathMonitor.start(queue: monitorQueue)
+  }
+
+  /// Concurrently probes candidate hosts with a lightweight /health ping to instantly discover the fastest reachable host
+  public func probeFastestHost() async {
+    let now = Date()
+    guard now.timeIntervalSince(lastProbedTime) >= 3.0 else { return }
+    lastProbedTime = now
+
+    let hosts = self.candidateHosts
+    await withTaskGroup(of: String?.self) { group in
+      for host in hosts {
+        group.addTask {
+          guard let url = URL(string: "\(host)/health") else { return nil }
+          var req = URLRequest(url: url)
+          req.timeoutInterval = host.contains("192.168.") ? 1.2 : 2.5
+          req.networkServiceType = .responsiveAV
+          if let (_, resp) = try? await self.session.data(for: req),
+             let http = resp as? HTTPURLResponse, http.statusCode == 200 {
+            return host
+          }
+          return nil
+        }
+      }
+
+      for await winner in group {
+        if let reachable = winner {
+          await MainActor.run {
+            if self.activeVerifiedHost != reachable {
+              NSLog("[ThorVision] Fast probe selected reachable host: %@", reachable)
+              self.activeVerifiedHost = reachable
+            }
+          }
+          break
+        }
+      }
     }
   }
 
@@ -227,9 +299,53 @@ public class ThorVisionClient: ObservableObject {
     }
   }
 
-  public var baseURL: String {
+  public var candidateHosts: [String] {
+    var list: [String] = []
+
+    // 1. If we have a verified working host for the current network, put it FIRST
+    if let verified = activeVerifiedHost, !verified.isEmpty {
+      list.append(verified)
+    }
+
     let custom = SettingsManager.shared.thorVisionHost.trimmingCharacters(in: .whitespacesAndNewlines)
-    return custom.isEmpty ? Secrets.thorVisionHost : custom
+    if !custom.isEmpty && !custom.contains(":8300") && !custom.contains("192.168.0.152") && !custom.contains("vikash191.local") && !custom.contains("192.168.0.149") && !list.contains(custom) {
+      list.append(custom)
+    }
+
+    if isCellular {
+      // On cellular (5G/LTE), private 192.168 LAN is unroutable. Prioritize Public HTTPS!
+      if !list.contains(Secrets.thorVisionPublicHost) {
+        list.append(Secrets.thorVisionPublicHost)
+      }
+      if !list.contains(Secrets.thorVisionTailscaleHost) {
+        list.append(Secrets.thorVisionTailscaleHost)
+      }
+    } else {
+      // On Wi-Fi: Try Local LAN first (if on home Wi-Fi), then Public HTTPS (for external Wi-Fi), then Tailscale
+      if !list.contains(Secrets.thorVisionHost) {
+        list.append(Secrets.thorVisionHost)
+      }
+      if !list.contains(Secrets.thorVisionPublicHost) {
+        list.append(Secrets.thorVisionPublicHost)
+      }
+      if !list.contains(Secrets.thorVisionTailscaleHost) {
+        list.append(Secrets.thorVisionTailscaleHost)
+      }
+    }
+
+    return list
+  }
+
+  public var baseURL: String {
+    if let verified = activeVerifiedHost, !verified.isEmpty {
+      return verified
+    }
+    let custom = SettingsManager.shared.thorVisionHost.trimmingCharacters(in: .whitespacesAndNewlines)
+    if !custom.isEmpty && !custom.contains(":8300") && !custom.contains("192.168.0.152") && !custom.contains("vikash191.local") && !custom.contains("192.168.0.149") {
+      return custom
+    }
+    // Safe global default that works on all Wi-Fi networks and cellular
+    return Secrets.thorVisionPublicHost
   }
 
   /// Sends a camera frame to Thor YOLOv8 + Supervision (or LocateAnything) for object detection & annotation
@@ -244,23 +360,27 @@ public class ThorVisionClient: ObservableObject {
     defer { isAnalyzing = false }
 
     let base64String = jpegData.base64EncodedString()
-    let primaryHost = baseURL
+    let hosts = candidateHosts
+    var lastThrownError: Error?
 
-    do {
-      return try await performAnalyze(host: primaryHost, base64String: base64String, returnAnnotated: returnAnnotated, rawImage: image, targetPrompt: targetPrompt, wantsRelations: wantsRelations)
-    } catch {
-      // Off the home network the .local name will not resolve, so fall back to
-      // Tailscale. Keyed on the Tailscale host itself rather than on whatever
-      // the LAN address happens to be today, which drifts with DHCP.
-      let fallbackHost = (primaryHost == Secrets.thorVisionTailscaleHost)
-        ? Secrets.thorVisionHost
-        : Secrets.thorVisionTailscaleHost
-      if fallbackHost != primaryHost {
-        NSLog("[ThorVision] Primary host %@ error (%@), trying fallback host: %@", primaryHost, error.localizedDescription, fallbackHost)
-        return try await performAnalyze(host: fallbackHost, base64String: base64String, returnAnnotated: returnAnnotated, rawImage: image, targetPrompt: targetPrompt, wantsRelations: wantsRelations)
+    for host in hosts {
+      do {
+        let res = try await performAnalyze(host: host, base64String: base64String, returnAnnotated: returnAnnotated, rawImage: image, targetPrompt: targetPrompt, wantsRelations: wantsRelations)
+        if self.activeVerifiedHost != host {
+          NSLog("[ThorVision] Successfully connected to host: %@", host)
+          self.activeVerifiedHost = host
+        }
+        return res
+      } catch {
+        NSLog("[ThorVision] Host %@ failed: %@, trying next available host", host, error.localizedDescription)
+        if self.activeVerifiedHost == host {
+          self.activeVerifiedHost = nil
+        }
+        lastThrownError = error
       }
-      throw error
     }
+
+    throw lastThrownError ?? NSError(domain: "ThorVision", code: -1009, userInfo: [NSLocalizedDescriptionKey: "All Thor Vision hosts unreachable"])
   }
 
   private func performAnalyze(host: String, base64String: String, returnAnnotated: Bool, rawImage: UIImage, targetPrompt: String?, wantsRelations: Bool = false) async throws -> ThorAnalysisResult {
@@ -284,6 +404,7 @@ public class ThorVisionClient: ObservableObject {
       "focus_zone_scale": 0.5,
       "return_annotated": returnAnnotated,
       "return_crops": false,
+      "conf_threshold": 0.25,
       "model": isGrounding ? "locate-anything-3b" : "yolo-ambient",
       "route": wantsRelations ? "relate-graph" : (isGrounding ? "locate-grounding" : "fast-ambient")
     ]
@@ -292,12 +413,18 @@ public class ThorVisionClient: ObservableObject {
       // SAM segments the whole frame before the relation model runs; measured
       // ~29s warm and ~47s cold on Thor.
       request.timeoutInterval = 120
-    }
-
-    if isGrounding {
+    } else if isGrounding {
       payload["prompt"] = prompt
       // Grounding runs for seconds; the ambient default would abort it.
       request.timeoutInterval = 45
+    } else {
+      // Live ambient scan stream:
+      // If attempting a local IP on a foreign Wi-Fi, time out fast (1.2s) so we immediately failover to public HTTPS!
+      if host.contains("192.168.") || host.contains("10.") || host.contains("172.") {
+        request.timeoutInterval = 1.2
+      } else {
+        request.timeoutInterval = 3.5
+      }
     }
 
     request.httpBody = try JSONSerialization.data(withJSONObject: payload)
@@ -371,7 +498,6 @@ public class ThorVisionClient: ObservableObject {
 
   /// Sends a structured multi-turn conversation with memory to Thor with optional camera frame
   public func askThorConversation(messages: [[String: Any]], image: UIImage? = nil) async throws -> String {
-    let primaryHost = baseURL
     var formattedMessages: [[String: Any]] = []
 
     for (index, msg) in messages.enumerated() {
@@ -408,7 +534,27 @@ public class ThorVisionClient: ObservableObject {
       "return_audio": true
     ]
 
-    return try await performThorChat(host: primaryHost, payload: payload)
+    let hosts = candidateHosts
+    var lastError: Error?
+
+    for host in hosts {
+      do {
+        let res = try await performThorChat(host: host, payload: payload)
+        if self.activeVerifiedHost != host {
+          NSLog("[ThorVision] Chat successfully connected to host: %@", host)
+          self.activeVerifiedHost = host
+        }
+        return res
+      } catch {
+        NSLog("[ThorVision] Chat host %@ error (%@), trying next host", host, error.localizedDescription)
+        if self.activeVerifiedHost == host {
+          self.activeVerifiedHost = nil
+        }
+        lastError = error
+      }
+    }
+
+    throw lastError ?? NSError(domain: "ThorVision", code: -1009, userInfo: [NSLocalizedDescriptionKey: "All Thor Chat hosts unreachable"])
   }
 
   /// Multimodal completion with Thor YOLO + Supervision + LLM returning both text and direct audio
@@ -416,13 +562,12 @@ public class ThorVisionClient: ObservableObject {
     messages: [[String: String]],
     image: UIImage? = nil
   ) async throws -> (text: String, audio: Data?) {
-    let primaryHost = baseURL
     var formattedMessages: [[String: Any]] = []
 
     // Ensure EDITH system identity is always enforced
     formattedMessages.append([
       "role": "system",
-      "content": "You are E.D.I.T.H. (Even Dead, I'm The Hero), an advanced tactical AI assistant integrated into smart glasses. You address the user with crisp, concise, intelligent situational awareness. Always identify yourself as EDITH, never as JARVIS. If vision telemetry or camera imagery is provided, give full, precise details about what you see. You have access to the following systems: Thor GPU (NVIDIA Locate Anything, YOLOv11, Qwen3-VL), Agent Zero autonomous agent (web browsing, code execution, file operations, server tasks), Project Nexus VPS (full server control), Media Vault (photo and video archive from the smart glasses), Thor Voice (Qwen3-TTS, Piper), and all connected services. When the user asks you to DO something, confirm you are delegating it to Agent Zero for execution."
+      "content": "You are E.D.I.T.H., an advanced tactical AI assistant operating through smart glasses for Chairman Vikash. You speak with crisp, calm situational intelligence and conversational presence. When camera imagery or vision telemetry is provided, describe and analyze what the Chairman is looking at in the physical world. Respond directly in 1-2 spoken sentences. Never append signatures, status lists, or canned delegation claims."
     ])
 
     for (index, msg) in messages.enumerated() {
@@ -458,26 +603,32 @@ public class ThorVisionClient: ObservableObject {
     let payload: [String: Any] = [
       "model": "vision-supervision",
       "messages": formattedMessages,
-      "max_tokens": 140,
+      "max_tokens": 350,
       "temperature": 0.2,
       "return_audio": true
     ]
 
-    do {
-      return try await performThorChatWithAudio(host: primaryHost, payload: payload)
-    } catch {
-      // Off the home network the .local name will not resolve, so fall back to
-      // Tailscale. Keyed on the Tailscale host itself rather than on whatever
-      // the LAN address happens to be today, which drifts with DHCP.
-      let fallbackHost = (primaryHost == Secrets.thorVisionTailscaleHost)
-        ? Secrets.thorVisionHost
-        : Secrets.thorVisionTailscaleHost
-      if fallbackHost != primaryHost {
-        NSLog("[ThorVision] Primary host %@ chat error (%@), trying fallback host: %@", primaryHost, error.localizedDescription, fallbackHost)
-        return try await performThorChatWithAudio(host: fallbackHost, payload: payload)
+    let hosts = candidateHosts
+    var lastError: Error?
+
+    for host in hosts {
+      do {
+        let res = try await performThorChatWithAudio(host: host, payload: payload)
+        if self.activeVerifiedHost != host {
+          NSLog("[ThorVision] Chat successfully connected to host: %@", host)
+          self.activeVerifiedHost = host
+        }
+        return res
+      } catch {
+        NSLog("[ThorVision] Chat host %@ error (%@), trying next host", host, error.localizedDescription)
+        if self.activeVerifiedHost == host {
+          self.activeVerifiedHost = nil
+        }
+        lastError = error
       }
-      throw error
     }
+
+    throw lastError ?? NSError(domain: "ThorVision", code: -1009, userInfo: [NSLocalizedDescriptionKey: "All Thor Chat hosts unreachable"])
   }
 
   /// Multimodal completion with Thor YOLO + Supervision + LLM
@@ -506,7 +657,7 @@ public class ThorVisionClient: ObservableObject {
     request.httpMethod = "POST"
     request.setValue("application/json", forHTTPHeaderField: "Content-Type")
     request.networkServiceType = .responsiveAV
-    request.timeoutInterval = 18.0
+    request.timeoutInterval = 15.0
     request.httpBody = try JSONSerialization.data(withJSONObject: payload)
 
     let (data, response) = try await session.data(for: request)
@@ -521,7 +672,10 @@ public class ThorVisionClient: ObservableObject {
        let firstChoice = choices.first,
        let message = firstChoice["message"] as? [String: Any],
        let content = message["content"] as? String {
-      let text = content.trimmingCharacters(in: .whitespacesAndNewlines)
+      var text = content.trimmingCharacters(in: .whitespacesAndNewlines)
+      text = text.replacingOccurrences(of: "J.A.R.V.I.S.", with: "EDITH")
+      text = text.replacingOccurrences(of: "JARVIS", with: "EDITH")
+      text = text.replacingOccurrences(of: "Jarvis", with: "EDITH")
       var audioData: Data? = nil
       if let audioB64 = json["audio_base64"] as? String, !audioB64.isEmpty {
         audioData = Data(base64Encoded: audioB64)
@@ -540,14 +694,27 @@ public class ThorVisionClient: ObservableObject {
       throw NSError(domain: "ThorVoice", code: 400, userInfo: [NSLocalizedDescriptionKey: "Invalid text encoding"])
     }
 
-    // 1. Try fast Piper voice on 8189 (sub-second synthesis)
+    // 1. Try public vision gateway or verified host /tts endpoint (works on all networks)
+    if let gatewayUrl = URL(string: "\(baseURL)/tts") {
+      var gateReq = URLRequest(url: gatewayUrl)
+      gateReq.httpMethod = "POST"
+      gateReq.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+      gateReq.networkServiceType = .responsiveAV
+      gateReq.timeoutInterval = 4.0
+      gateReq.httpBody = bodyData
+      if let (gData, gResp) = try? await session.data(for: gateReq),
+         let gHttp = gResp as? HTTPURLResponse, gHttp.statusCode == 200, gData.count > 100 {
+        return gData
+      }
+    }
+
+    // 2. Try fast Piper voice on local LAN 8189 (sub-second synthesis if at home)
     if let piperUrl = URL(string: "\(Secrets.thorPiperVoiceHost)/tts") {
       var piperReq = URLRequest(url: piperUrl)
       piperReq.httpMethod = "POST"
       piperReq.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
       piperReq.networkServiceType = .responsiveAV
-      // Piper answers in ~1.3s over Tailscale; a 2s budget aborted valid responses.
-      piperReq.timeoutInterval = 6.0
+      piperReq.timeoutInterval = 2.0
       piperReq.httpBody = bodyData
       if let (pData, pResp) = try? await session.data(for: piperReq),
          let pHttp = pResp as? HTTPURLResponse, pHttp.statusCode == 200, pData.count > 100 {
@@ -555,14 +722,13 @@ public class ThorVisionClient: ObservableObject {
       }
     }
 
-    // 2. Try Qwen3-TTS on 8200
+    // 3. Try Qwen3-TTS on local LAN 8200
     if let qwenUrl = URL(string: "\(Secrets.thorVoiceHost)/tts") {
       var qwenReq = URLRequest(url: qwenUrl)
       qwenReq.httpMethod = "POST"
       qwenReq.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
       qwenReq.networkServiceType = .responsiveAV
-      // Qwen3-TTS measures ~2.7s over Tailscale.
-      qwenReq.timeoutInterval = 10.0
+      qwenReq.timeoutInterval = 4.0
       qwenReq.httpBody = bodyData
       if let (qData, qResp) = try? await session.data(for: qwenReq),
          let qHttp = qResp as? HTTPURLResponse, qHttp.statusCode == 200, qData.count > 100 {

@@ -49,8 +49,11 @@ public class EDITHVoiceAssistant: NSObject, ObservableObject {
   private var silenceTimer: Timer?
   private var isQueryInFlight: Bool = false
   private var isEDITHSpeaking: Bool = false
+  private var isMutedPostSpeech: Bool = false
   private var isRestartingRecognizer: Bool = false
   private var lastRecognizerErrorTime: Date = .distantPast
+  private var lastProcessedQuery: String = ""
+  private var lastProcessedQueryTime: Date = .distantPast
 
   // Conversational Multi-Turn History
   private var conversationHistory: [[String: String]] = []
@@ -184,8 +187,8 @@ public class EDITHVoiceAssistant: NSObject, ObservableObject {
       }
 
       // CRITICAL: Mute microphone feed into recognizer while EDITH is speaking
-      // This eliminates echo feedback where EDITH listens to his own voice!
-      guard !self.isEDITHSpeaking else { return }
+      // or during post-speech cooldown to eliminate echo loops!
+      guard !self.isEDITHSpeaking && !self.isMutedPostSpeech else { return }
       guard let request = self.recognitionRequest else { return }
       request.append(buffer)
     }
@@ -270,14 +273,14 @@ public class EDITHVoiceAssistant: NSObject, ObservableObject {
     userTranscript = trimmed
     state = .listening
 
-    // Silence endpointing timer: when user stops speaking for 1.1s, trigger AI response
+    // Silence endpointing timer: when user stops speaking for 1.0s, trigger AI response
     silenceTimer?.invalidate()
-    silenceTimer = Timer.scheduledTimer(withTimeInterval: 1.1, repeats: false) { [weak self] _ in
+    silenceTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: false) { [weak self] _ in
       Task { @MainActor [weak self] in
         guard let self = self else { return }
         self.silenceTimer = nil
-        guard self.isVoiceActive && !self.isEDITHSpeaking else { return }
-        let utterance = self.userTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard self.isVoiceActive && !self.isEDITHSpeaking && !self.isMutedPostSpeech else { return }
+        let utterance = self.normalizeSTT(self.userTranscript.trimmingCharacters(in: .whitespacesAndNewlines))
         if !utterance.isEmpty {
           await self.processEDITHQuery(utterance)
         }
@@ -288,8 +291,8 @@ public class EDITHVoiceAssistant: NSObject, ObservableObject {
       silenceTimer?.invalidate()
       silenceTimer = nil
       Task {
-        guard self.isVoiceActive && !self.isEDITHSpeaking else { return }
-        let utterance = self.userTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard self.isVoiceActive && !self.isEDITHSpeaking && !self.isMutedPostSpeech else { return }
+        let utterance = self.normalizeSTT(self.userTranscript.trimmingCharacters(in: .whitespacesAndNewlines))
         if !utterance.isEmpty {
           await self.processEDITHQuery(utterance)
         }
@@ -297,23 +300,58 @@ public class EDITHVoiceAssistant: NSObject, ObservableObject {
     }
   }
 
+  private func normalizeSTT(_ text: String) -> String {
+    var s = text
+    let dict = [
+      "qualifyu": "coolify", "qualify": "coolify", "coolif": "coolify",
+      "pink coolify": "ping coolify", "pink ": "ping ", "pin coolify": "ping coolify",
+      "the ops": "devops", "vops": "devops"
+    ]
+    for (k, v) in dict {
+      s = s.replacingOccurrences(of: k, with: v, options: .caseInsensitive)
+    }
+    return s
+  }
+
   private func isVisualQuery(_ query: String) -> Bool {
-    // Unconditionally connect EDITH to vision so she has full context at all times.
-    return true
+    let lower = query.lowercased()
+    return isLocateQuery(query) || isWhatIsThisQuery(query) || isRelationQuery(query) ||
+           lower.contains("look at") || lower.contains("see this") || lower.contains("camera") ||
+           lower.contains("what do you see") || lower.contains("what can you see") ||
+           lower.contains("in front of me") || lower.contains("describe what")
   }
 
   /// True only when the user asks to pinpoint something in the current frame,
-  /// e.g. "where is my wallet" or "what do you find in the picture".
+  /// e.g. "where is my wallet", "find my keys", or "what do you find in the picture".
   /// This is the one path that reaches LocateAnything; everything else is YOLO.
   private func isLocateQuery(_ query: String) -> Bool {
     let lower = query.lowercased()
-    if lower.hasPrefix("where is") || lower.hasPrefix("where are") { return true }
+    if lower.hasPrefix("where is") || lower.hasPrefix("where are") || lower.hasPrefix("where's") { return true }
+    if lower.contains("where is") || lower.contains("where are") || lower.contains("where's") { return true }
+
+    let locatePrefixes = ["find ", "locate ", "spot ", "point out ", "show me "]
+    if locatePrefixes.contains(where: { lower.hasPrefix($0) || lower.contains(" \($0)") }) {
+      return true
+    }
 
     let locateVerbs = ["find", "locate", "point out", "spot", "show me"]
     let imageNouns = ["picture", "image", "photo", "frame", "shot", "view"]
     let hasVerb = locateVerbs.contains { lower.contains($0) }
     let hasNoun = imageNouns.contains { lower.contains($0) }
     return hasVerb && hasNoun
+  }
+
+  /// True when the user asks to identify or describe the object in view:
+  /// e.g. "what is this", "what am i looking at", "tell me what this is".
+  /// Routes to Qwen via Agent Zero with visual telemetry context.
+  private func isWhatIsThisQuery(_ query: String) -> Bool {
+    let lower = query.lowercased().trimmingCharacters(in: .punctuationCharacters)
+    let triggers = [
+      "what is this", "what's this", "what is that", "what's that",
+      "what am i looking at", "what do i see", "what can you see", "what do you see",
+      "identify this", "identify that", "tell me what this is", "describe this", "what am i seeing"
+    ]
+    return triggers.contains { lower.contains($0) }
   }
 
   /// True when the user asks how things in the frame relate to each other,
@@ -337,8 +375,10 @@ public class EDITHVoiceAssistant: NSObject, ObservableObject {
     for phrase in ["what do you find in the", "what can you find in the",
                    "can you find the", "can you find", "do you find",
                    "where is the", "where is", "where are the", "where are",
+                   "where's the", "where's",
                    "point out the", "point out", "locate the", "locate",
                    "show me the", "show me", "find the", "find",
+                   "spot the", "spot",
                    "in the picture", "in the image", "in the photo",
                    "in the frame", "in this picture", "in this image"] {
       t = t.replacingOccurrences(of: phrase, with: " ")
@@ -360,6 +400,7 @@ public class EDITHVoiceAssistant: NSObject, ObservableObject {
       "monitor", "track", "deploy", "restart", "stop ", "start ",
       "turn on", "turn off", "list ", "show me the", "get me the",
       "pull up", "open nexus", "agent zero", "on thor", "on the server",
+      "coolify", "vops", "test", "repo", "chairman", "git ", "audit",
       "play ", "pause", "next", "previous", "media vault"
     ]
     return agentKeywords.contains { lower.contains($0) }
@@ -375,25 +416,49 @@ public class EDITHVoiceAssistant: NSObject, ObservableObject {
   private func processEDITHQuery(_ query: String) async {
     guard isVoiceActive else { return }
     guard !isQueryInFlight else { return }
+    guard !isEDITHSpeaking && !isMutedPostSpeech else { return }
+
+    let trimmedQuery = query.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmedQuery.isEmpty else { return }
+
+    // Guard against acoustic echo loops where the microphone transcribes EDITH's own voice
+    let lowerQuery = trimmedQuery.lowercased()
+    let lowerLastSpoken = lastSpokenText.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+    if !lowerLastSpoken.isEmpty && (lowerLastSpoken.contains(lowerQuery) || lowerQuery.contains(lowerLastSpoken)) {
+      NSLog("[EDITH] Discarded self-echo of assistant's own speech: '%@'", trimmedQuery)
+      userTranscript = ""
+      state = .listening
+      return
+    }
+
+    if lowerQuery == lastProcessedQuery.lowercased() && Date().timeIntervalSince(lastProcessedQueryTime) < 3.5 {
+      NSLog("[EDITH] Discarded rapid duplicate query loop: '%@'", trimmedQuery)
+      userTranscript = ""
+      state = .listening
+      return
+    }
+
+    lastProcessedQuery = trimmedQuery
+    lastProcessedQueryTime = Date()
     isQueryInFlight = true
     state = .thinking
-    userTranscript = query
+    userTranscript = trimmedQuery
 
-    let needsVision = isVisualQuery(query)
-    let needsAgent = isAgentTask(query)
-    NSLog("[EDITH] Processing: '%@' (vision: %@, agent: %@)", query, needsVision ? "YES" : "NO", needsAgent ? "YES" : "NO")
+    let needsVision = isVisualQuery(trimmedQuery)
+    let needsAgent = isAgentTask(trimmedQuery)
+    NSLog("[EDITH] Processing: '%@' (vision: %@, agent: %@)", trimmedQuery, needsVision ? "YES" : "NO", needsAgent ? "YES" : "NO")
 
     var frameImage: UIImage? = nil
     var visionContext: String = ""
 
-    // Grab visual frame if relevant
-    if needsVision {
-      frameImage = getVisualFrame?()
-      if frameImage == nil && CustomGlassesManager.shared.state == .connected {
+    // Grab visual frame if relevant or available from glasses/camera
+    frameImage = getVisualFrame?()
+    if frameImage == nil && CustomGlassesManager.shared.state == .connected {
+      if needsVision {
         let previousImage = CustomGlassesManager.shared.latestCapturedImage
         CustomGlassesManager.shared.triggerAIPhotoCapture()
-        for _ in 0..<16 {
-          try? await Task.sleep(nanoseconds: 100_000_000)
+        for _ in 0..<6 {
+          try? await Task.sleep(nanoseconds: 50_000_000)
           if let fresh = CustomGlassesManager.shared.latestCapturedImage, fresh !== previousImage {
             frameImage = fresh
             NSLog("[EDITH] Captured fresh photo from glasses (%dx%d)", Int(fresh.size.width), Int(fresh.size.height))
@@ -404,8 +469,8 @@ public class EDITHVoiceAssistant: NSObject, ObservableObject {
       if frameImage == nil {
         frameImage = CustomGlassesManager.shared.latestCapturedImage
       }
-      visionContext = ThorVisionClient.shared.lastResult?.summaryText ?? ThorVisionClient.shared.liveSummary
     }
+    visionContext = ThorVisionClient.shared.lastResult?.summaryText ?? ThorVisionClient.shared.liveSummary
 
     // Maintain multi-turn conversation memory (up to 12 turns)
     conversationHistory.append(["role": "user", "content": query])
@@ -437,13 +502,19 @@ public class EDITHVoiceAssistant: NSObject, ObservableObject {
           image: frame, returnAnnotated: true, targetPrompt: target
         )
         answer = located.summaryText
+      } else if isWhatIsThisQuery(query) {
+        // --- Route 2: 'what is this' (Qwen via Thor LLM) with visual context ---
+        NSLog("[EDITH] Routing 'what is this' to Thor LLM with vision telemetry")
+        (answer, directAudio) = try await ThorVisionClient.shared.askThorConversationWithAudio(
+          messages: conversationHistory,
+          image: frameImage
+        )
       } else if needsAgent {
-        // --- Agent Zero path: full autonomous execution with Nexus/VPS/Thor/web access ---
-        NSLog("[EDITH] Routing to Agent Zero for autonomous execution")
-        answer = await AgentZeroClient.shared.dispatch(
-          task: query,
-          visionContext: visionContext.isEmpty ? nil : visionContext,
-          conversationHistory: conversationHistory
+        // --- Chairman Executive path: Coolify, DevOps, Thor GPU & Viktron AI audit ---
+        NSLog("[EDITH] Routing Chairman directive to Thor Executive Gateway")
+        (answer, directAudio) = try await ThorVisionClient.shared.askThorConversationWithAudio(
+          messages: conversationHistory,
+          image: frameImage
         )
       } else {
         // --- Thor LLM path: fast Q&A with vision context via Qwen/LLM ---
@@ -453,23 +524,24 @@ public class EDITHVoiceAssistant: NSObject, ObservableObject {
         )
       }
 
-      self.edithResponse = answer
-      self.lastSpokenText = answer
-      conversationHistory.append(["role": "assistant", "content": answer])
-      NSLog("[EDITH] Response (%@): %@", needsAgent ? "AgentZero" : "ThorLLM", answer)
+      let sanitizedAnswer = sanitizeResponseText(answer)
+      self.edithResponse = sanitizedAnswer
+      self.lastSpokenText = sanitizedAnswer
+      conversationHistory.append(["role": "assistant", "content": sanitizedAnswer])
+      NSLog("[EDITH] Response (%@): %@", needsAgent ? "AgentZero" : "ThorLLM", sanitizedAnswer)
 
       if let audio = directAudio, !audio.isEmpty {
-        playDirectThorAudio(audio, fallbackText: answer)
+        playDirectThorAudio(audio, fallbackText: sanitizedAnswer)
       } else {
-        speak(text: answer)
+        speak(text: sanitizedAnswer)
       }
     } catch {
       NSLog("[EDITH] AI error: %@, using fallback", error.localizedDescription)
       let fallback: String
       if !visionContext.isEmpty {
-        fallback = "Based on my sensor telemetry, I observe: \(visionContext), sir."
+        fallback = "Based on my sensor telemetry, I observe: \(visionContext), Chairman."
       } else {
-        fallback = "At your service, sir. Thor, Agent Zero, and Project Nexus systems are standing by."
+        fallback = "At your service, Chairman. Thor systems and tactical vision are standing by."
       }
       self.edithResponse = fallback
       conversationHistory.append(["role": "assistant", "content": fallback])
@@ -477,6 +549,42 @@ public class EDITHVoiceAssistant: NSObject, ObservableObject {
     }
 
     isQueryInFlight = false
+  }
+
+  /// Strips robotic signature blocks, markdown, and status summaries for crisp spoken voice
+  private func sanitizeResponseText(_ raw: String) -> String {
+    var text = raw
+      .replacingOccurrences(of: "J.A.R.V.I.S.", with: "EDITH")
+      .replacingOccurrences(of: "JARVIS", with: "EDITH")
+      .replacingOccurrences(of: "Jarvis", with: "EDITH")
+
+    // Strip parenthetical signature blocks like (EDITH - Executive Tactical AI...)
+    if let regex = try? NSRegularExpression(pattern: "\\s*\\([^\\)]*EDITH[^\\)]*\\)", options: [.caseInsensitive]) {
+      text = regex.stringByReplacingMatches(in: text, options: [], range: NSRange(location: 0, length: text.utf16.count), withTemplate: "")
+    }
+
+    // Filter out metadata and status lines
+    let lines = text.components(separatedBy: .newlines)
+    var keptLines: [String] = []
+    for line in lines {
+      let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+      if trimmed.isEmpty { continue }
+      let lower = trimmed.lowercased()
+      if lower.hasPrefix("status:") || lower.hasPrefix("systems:") || lower.hasPrefix("location:") ||
+         lower.hasPrefix("role:") || lower.hasPrefix("core fleet:") || lower.contains("coolify.viktron.ai") ||
+         lower.contains("coolify deployment cluster") {
+        continue
+      }
+      keptLines.append(trimmed)
+    }
+
+    text = keptLines.joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+
+    for ch in ["*", "#", "_", "`", "~"] {
+      text = text.replacingOccurrences(of: ch, with: "")
+    }
+
+    return text.trimmingCharacters(in: .whitespacesAndNewlines)
   }
 
   private func formatConversationHistory() -> String {
@@ -558,14 +666,24 @@ public class EDITHVoiceAssistant: NSObject, ObservableObject {
   }
 
   private func speakWithLocalNeuralVoice(text: String) {
-    let utterance = AVSpeechUtterance(string: text)
-    if let britishVoice = AVSpeechSynthesisVoice(language: "en-GB") {
-      utterance.voice = britishVoice
-    } else {
-      utterance.voice = AVSpeechSynthesisVoice(language: "en-US")
-    }
+    let cleanText = text
+      .replacingOccurrences(of: "J.A.R.V.I.S.", with: "EDITH")
+      .replacingOccurrences(of: "JARVIS", with: "EDITH")
+      .replacingOccurrences(of: "Jarvis", with: "EDITH")
+
+    let utterance = AVSpeechUtterance(string: cleanText)
+
+    // Select E.D.I.T.H. tactical female voice (prefer Ava, Samantha, or primary en-US female voice)
+    let voices = AVSpeechSynthesisVoice.speechVoices()
+    let edithVoice = voices.first(where: { $0.identifier.contains("Ava") || $0.name.contains("Ava") })
+      ?? voices.first(where: { $0.identifier.contains("Samantha") || $0.name.contains("Samantha") })
+      ?? voices.first(where: { $0.language == "en-US" && $0.gender == .female })
+      ?? voices.first(where: { $0.language.starts(with: "en") && $0.gender == .female })
+      ?? AVSpeechSynthesisVoice(language: "en-US")
+
+    utterance.voice = edithVoice
     utterance.rate = 0.52
-    utterance.pitchMultiplier = 1.02
+    utterance.pitchMultiplier = 1.05
     utterance.volume = 1.0
     speechSynthesizer.speak(utterance)
   }
@@ -576,7 +694,28 @@ public class EDITHVoiceAssistant: NSObject, ObservableObject {
     }
     audioPlayer?.stop()
     isEDITHSpeaking = false
+    isMutedPostSpeech = false
     state = isVoiceActive ? .listening : .idle
+  }
+
+  private func handleSpeechCompleted() {
+    isEDITHSpeaking = false
+    isMutedPostSpeech = true
+    userTranscript = ""
+
+    // 700ms cooldown to let room acoustics and speaker echo settle before opening microphone
+    Task { @MainActor [weak self] in
+      try? await Task.sleep(nanoseconds: 700_000_000)
+      guard let self = self else { return }
+      self.isMutedPostSpeech = false
+      guard self.isVoiceActive else {
+        self.state = .idle
+        return
+      }
+      self.state = .listening
+      self.userTranscript = ""
+      try? self.restartListeningTask()
+    }
   }
 }
 
@@ -592,32 +731,13 @@ extension EDITHVoiceAssistant: AVSpeechSynthesizerDelegate {
 
   nonisolated public func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
     Task { @MainActor in
-      self.isEDITHSpeaking = false
-
-      guard self.isVoiceActive else {
-        self.state = .idle
-        return
-      }
-
-      self.state = .listening
-      self.userTranscript = ""
-
-      // Restart clean recognition session ready for the user's next spoken sentence
-      try? self.restartListeningTask()
+      self.handleSpeechCompleted()
     }
   }
 
   nonisolated public func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) {
     Task { @MainActor in
-      self.isEDITHSpeaking = false
-      guard self.isVoiceActive else {
-        self.state = .idle
-        return
-      }
-
-      self.state = .listening
-      self.userTranscript = ""
-      try? self.restartListeningTask()
+      self.handleSpeechCompleted()
     }
   }
 }
@@ -627,31 +747,13 @@ extension EDITHVoiceAssistant: AVSpeechSynthesizerDelegate {
 extension EDITHVoiceAssistant: AVAudioPlayerDelegate {
   nonisolated public func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
     Task { @MainActor in
-      self.isEDITHSpeaking = false
-
-      guard self.isVoiceActive else {
-        self.state = .idle
-        return
-      }
-
-      self.state = .listening
-      self.userTranscript = ""
-
-      // Resume continuous listening for user's next question
-      try? self.restartListeningTask()
+      self.handleSpeechCompleted()
     }
   }
 
   nonisolated public func audioPlayerDecodeErrorDidOccur(_ player: AVAudioPlayer, error: Error?) {
     Task { @MainActor in
-      self.isEDITHSpeaking = false
-      guard self.isVoiceActive else {
-        self.state = .idle
-        return
-      }
-      self.state = .listening
-      self.userTranscript = ""
-      try? self.restartListeningTask()
+      self.handleSpeechCompleted()
     }
   }
 }

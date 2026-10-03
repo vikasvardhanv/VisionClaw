@@ -1,4 +1,4 @@
-# JARVIS + VisionClaw Integration
+# EDITH + VisionClaw Integration
 
 ## Setup
 

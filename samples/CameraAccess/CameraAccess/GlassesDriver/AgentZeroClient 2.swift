@@ -7,13 +7,13 @@ public class AgentZeroClient {
   private let session = URLSession.shared
 
   public func dispatch(task: String, visionContext: String?, conversationHistory: [[String: String]]) async -> String {
-    guard let url = URL(string: "\(Secrets.agentZeroHost)/v1/chat/completions") else {
+    guard let url = URL(string: "\(Secrets.thorVisionHost)/v1/chat/completions") else {
       return "Agent Zero connection error."
     }
 
     let systemPrompt = """
-    You are CEO (Agent Zero), an autonomous agent with access to tools.
-    Available tools: send_email, run_bash, fetch_url, execute_code.
+    You are CEO (Agent Zero), an autonomous executive agent with access to tools.
+    Available tools: Coolify cloud deployment, Thor GPU, repo tests, shell execution.
     Current vision context: \(visionContext ?? "None available")
     """
 
@@ -25,7 +25,7 @@ public class AgentZeroClient {
     }
 
     let payload: [String: Any] = [
-      "model": "agent-zero",
+      "model": "qwen3-coder:latest",
       "messages": [
         ["role": "system", "content": systemPrompt]
       ] + messages,
@@ -38,7 +38,7 @@ public class AgentZeroClient {
       var request = URLRequest(url: url)
       request.httpMethod = "POST"
       request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-      request.timeoutInterval = 10
+      request.timeoutInterval = 60
       request.httpBody = try JSONSerialization.data(withJSONObject: payload)
 
       let (data, response) = try await session.data(for: request)

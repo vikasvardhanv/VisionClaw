@@ -20,7 +20,12 @@ final class SettingsManager: ObservableObject {
     case edithWakeWordEnabled
   }
 
-  private init() {}
+  private init() {
+    let saved = defaults.string(forKey: Key.thorVisionHost.rawValue) ?? ""
+    if saved.contains("vikash191.local") || saved.contains("192.168.0.152") || saved.contains("192.168.0.149") || saved.contains(":8300") {
+      defaults.removeObject(forKey: Key.thorVisionHost.rawValue)
+    }
+  }
 
   // MARK: - Gemini
 
@@ -71,12 +76,11 @@ final class SettingsManager: ObservableObject {
   var thorVisionHost: String {
     get {
       let saved = defaults.string(forKey: Key.thorVisionHost.rawValue) ?? ""
-      // Port 8300 is the retired vision server; a device that already stored it
-      // would otherwise keep hitting a dead port forever.
-      if !saved.isEmpty && !saved.contains(":8300") {
+      // Clean up retired ports or stale IPs/mDNS names
+      if !saved.isEmpty && !saved.contains(":8300") && !saved.contains("192.168.0.152") && !saved.contains("192.168.0.149") && !saved.contains("vikash191.local") {
         return saved
       }
-      return Secrets.thorVisionHost
+      return Secrets.thorVisionPublicHost
     }
     set { defaults.set(newValue, forKey: Key.thorVisionHost.rawValue) }
   }

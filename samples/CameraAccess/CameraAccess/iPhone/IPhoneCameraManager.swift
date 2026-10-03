@@ -101,14 +101,24 @@ extension IPhoneCameraManager: AVCaptureVideoDataOutputSampleBufferDelegate {
     let width = CVPixelBufferGetWidth(pixelBuffer)
     let height = CVPixelBufferGetHeight(pixelBuffer)
     let ciImage = CIImage(cvPixelBuffer: pixelBuffer)
-    let rect = CGRect(x: 0, y: 0, width: width, height: height)
 
-    guard let cgImage = context.createCGImage(ciImage, from: rect) else { return }
+    let finalCI: CIImage
+    let renderRect: CGRect
+    if width > height {
+      // Camera sensor natively delivers landscape; rotate to upright portrait so YOLO sees objects right-side up
+      finalCI = ciImage.oriented(.right)
+      renderRect = CGRect(x: 0, y: 0, width: height, height: width)
+    } else {
+      finalCI = ciImage
+      renderRect = CGRect(x: 0, y: 0, width: width, height: height)
+    }
+
+    guard let cgImage = context.createCGImage(finalCI, from: renderRect) else { return }
     let image = UIImage(cgImage: cgImage)
 
     frameCount += 1
     if frameCount == 1 || frameCount % 90 == 0 {
-      NSLog("[iPhoneCamera] Delivered frame #%d (%dx%d)", frameCount, width, height)
+      NSLog("[iPhoneCamera] Delivered upright frame #%d (%dx%d)", frameCount, Int(image.size.width), Int(image.size.height))
     }
 
     onFrameCaptured?(image)

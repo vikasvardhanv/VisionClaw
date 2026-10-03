@@ -164,22 +164,30 @@ public struct EDITHVoiceHUDView: View {
 
       // Quick One-Tap Action Chips
       if edith.isVoiceActive {
-        HStack(spacing: 8) {
-          QuickPromptButton(title: "Identify Object", icon: "viewfinder") {
-            Task {
-              await edith.askEDITHDirectly(question: "Can you identify what object this is, sir?")
+        ScrollView(.horizontal, showsIndicators: false) {
+          HStack(spacing: 8) {
+            QuickPromptButton(title: "Identify Object", icon: "viewfinder") {
+              Task {
+                await edith.askEDITHDirectly(question: "Can you identify what object this is, sir?")
+              }
             }
-          }
 
-          QuickPromptButton(title: "Describe View", icon: "eye.fill") {
-            Task {
-              await edith.askEDITHDirectly(question: "Please describe what is currently in front of me.")
+            QuickPromptButton(title: "Describe View", icon: "eye.fill") {
+              Task {
+                await edith.askEDITHDirectly(question: "Please describe what is currently in front of me.")
+              }
             }
-          }
 
-          QuickPromptButton(title: "Read Text", icon: "doc.text.magnifyingglass") {
-            Task {
-              await edith.askEDITHDirectly(question: "Can you read any text or signs you see?")
+            QuickPromptButton(title: "Read Text", icon: "doc.text.magnifyingglass") {
+              Task {
+                await edith.askEDITHDirectly(question: "Can you read any text or signs you see?")
+              }
+            }
+
+            QuickPromptButton(title: "Task Audit", icon: "list.clipboard.fill") {
+              Task {
+                await edith.askEDITHDirectly(question: "What tasks were initiated, and what is our audit status?")
+              }
             }
           }
         }

@@ -74,14 +74,19 @@ struct StreamView: View {
             Image(systemName: "viewfinder")
               .foregroundColor(thor.lastError != nil ? .red : .green)
               .font(.system(size: 13, weight: .bold))
-            Text(thor.lastError != nil ? "Thor: \(thor.lastError!)" : (thor.liveSummary.isEmpty ? "NVIDIA Locate Anything: Scanning..." : thor.liveSummary))
+            let scanText: String = {
+              if let err = thor.lastError { return "Thor: \(err)" }
+              if !thor.liveSummary.isEmpty { return thor.liveSummary }
+              return "EDITH Vision: Scanning scene..."
+            }()
+            Text(scanText)
               .font(.system(size: 13, weight: .semibold, design: .monospaced))
               .foregroundColor(.white)
               .lineLimit(1)
             Spacer()
 
             // Active Model Badge
-            Text(thor.targetPrompt.isEmpty ? "NVIDIA Locate Anything" : "Target: \(thor.targetPrompt)")
+            Text(thor.targetPrompt.isEmpty ? "YOLOv11 Ambient" : "Locate: \(thor.targetPrompt)")
               .font(.system(size: 10, weight: .bold, design: .monospaced))
               .foregroundColor(Color(red: 0.0, green: 0.88, blue: 1.0))
               .padding(.horizontal, 6)

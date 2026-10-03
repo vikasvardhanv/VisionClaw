@@ -80,6 +80,12 @@ struct NonStreamView: View {
           }
 
           Menu {
+            Button("Mission Control Audit") {
+              let host = ThorVisionClient.shared.baseURL
+              if let url = URL(string: "\(host)/audit") {
+                UIApplication.shared.open(url)
+              }
+            }
             Button("Scan for Glasses") {
               showGlassesScan = true
             }
