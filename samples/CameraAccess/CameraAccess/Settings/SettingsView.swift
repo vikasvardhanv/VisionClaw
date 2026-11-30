@@ -52,6 +52,7 @@ struct SettingsView: View {
   @AppStorage(IntelligenceEngine.defaultsKey) private var intelligenceRaw = IntelligenceEngine.openai.rawValue
   @AppStorage(SettingsManager.showCaptionsKey) private var showCaptions = true
   @AppStorage(SettingsManager.chairmanModeKey) private var chairmanMode = false
+  @AppStorage(SettingsManager.edithScreenKey) private var showEDITH = true
 
   var body: some View {
     NavigationView {
@@ -83,6 +84,12 @@ struct SettingsView: View {
           ? "EDITH takes your requests and gets them done through your apps, the CEO, GitHub and your servers. Merges and trades still wait for your tap in Telegram. Applies to the next call."
           : "The assistant works as usual. Applies to the next call.")) {
           Toggle("Chairman mode", isOn: $chairmanMode)
+        }
+
+        Section(header: Text("EDITH"), footer: Text(showEDITH
+          ? "EDITH's face, Thor object detection and her voice are the main screen. Tap Call there for the LiveKit call."
+          : "The LiveKit call is the main screen. Turn this on to go back to EDITH.")) {
+          Toggle("EDITH screen", isOn: $showEDITH)
         }
 
         // Cloud gateway is the only backend now.

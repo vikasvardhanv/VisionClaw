@@ -65,11 +65,16 @@ struct VisionRootView: View {
   @State private var needsAccessCode =
     (SettingsManager.shared.agentBackend == .cloud && !GeminiConfig.isAgentConfigured)
     || SettingsManager.shared.accountStatus == "pending"
+  /// EDITH (face + Thor vision + voice) is the front door; "Call" swaps to
+  /// the LiveKit screen and Settings -> EDITH screen swaps back.
+  @AppStorage(SettingsManager.edithScreenKey) private var showEDITH = true
 
   var body: some View {
     Group {
       if needsAccessCode {
         AccessCodeView(onUnlocked: { needsAccessCode = false })
+      } else if showEDITH {
+        EDITHHomeView(onOpenCall: { showEDITH = false })
       } else if let wearables {
         GlassesCapableRootView(wearables: wearables)
       } else {

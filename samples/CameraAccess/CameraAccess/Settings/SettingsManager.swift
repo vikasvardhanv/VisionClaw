@@ -135,6 +135,20 @@ final class SettingsManager {
     set { defaults.set(newValue, forKey: Self.showCaptionsKey) }
   }
 
+  static let edithScreenKey = "edithScreen"
+  static let thorVisionHostKey = "thorVisionHost"
+
+  /// Saved override for the EDITH vision server, else the public host.
+  /// Retired ports and old Thor IPs are ignored so a stale value cannot stick.
+  var thorVisionHost: String {
+    get {
+      let saved = defaults.string(forKey: Self.thorVisionHostKey) ?? ""
+      if !saved.isEmpty && !Secrets.staleThorHosts.contains(where: saved.contains) { return saved }
+      return Secrets.thorVisionPublicHost
+    }
+    set { defaults.set(newValue, forKey: Self.thorVisionHostKey) }
+  }
+
   static let chairmanModeKey = "chairmanMode"
 
   /// Off by default. Sent with the room ticket; the gateway honours it only for
