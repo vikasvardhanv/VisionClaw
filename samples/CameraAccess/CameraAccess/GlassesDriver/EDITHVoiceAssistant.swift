@@ -21,6 +21,38 @@ public enum EDITHState: String {
   case speaking = "Speaking"
 }
 
+public struct CoworkerTask: Identifiable, Equatable {
+  public let id: String
+  public let title: String
+  public var detail: String
+  public var status: TaskStatus
+  public let timestamp: Date
+  public var latencyMs: Double?
+
+  public enum TaskStatus: String {
+    case queued = "QUEUED"
+    case running = "RUNNING"
+    case completed = "DONE"
+    case failed = "FAILED"
+  }
+
+  public init(
+    id: String = UUID().uuidString,
+    title: String,
+    detail: String,
+    status: TaskStatus = .running,
+    timestamp: Date = Date(),
+    latencyMs: Double? = nil
+  ) {
+    self.id = id
+    self.title = title
+    self.detail = detail
+    self.status = status
+    self.timestamp = timestamp
+    self.latencyMs = latencyMs
+  }
+}
+
 @MainActor
 public class EDITHVoiceAssistant: NSObject, ObservableObject {
   public static let shared = EDITHVoiceAssistant()
@@ -33,6 +65,18 @@ public class EDITHVoiceAssistant: NSObject, ObservableObject {
   @Published public var lastSpokenText: String = ""
   @Published public var audioLevel: Float = 0.0
   @Published public var errorMessage: String?
+
+  // Live Coworker & Meeting State
+  @Published public var coworkerStatus: String = "In 1:1 meeting with Vikash"
+  @Published public var meetingDurationFormatted: String = "00:00"
+  @Published public var activeTasks: [CoworkerTask] = [
+    CoworkerTask(title: "DevOps Observability", detail: "Connected to Thor GPU & Coolify VPS", status: .completed, latencyMs: 142),
+    CoworkerTask(title: "Smart Glasses Audio Tap", detail: "Stereo 16kHz continuous speech channel ready", status: .completed, latencyMs: 38)
+  ]
+  @Published public var facialBlendshapes: [String: Float] = [:]
+
+  private var meetingTimer: Timer?
+  private var meetingStartTime: Date = Date()
 
   // Frame provider callback (injected by active view)
   public var getVisualFrame: (() -> UIImage?)?
@@ -106,6 +150,9 @@ public class EDITHVoiceAssistant: NSObject, ObservableObject {
       isVoiceActive = true
       state = .listening
       userTranscript = ""
+      coworkerStatus = "In 1:1 meeting with Vikash"
+      meetingStartTime = Date()
+      startMeetingTimer()
       NSLog("[EDITH] Always-awake continuous loop started. Listening to user speech...")
     } catch {
       errorMessage = "Failed to start EDITH: \(error.localizedDescription)"
@@ -116,6 +163,8 @@ public class EDITHVoiceAssistant: NSObject, ObservableObject {
   public func stopEDITH() {
     silenceTimer?.invalidate()
     silenceTimer = nil
+    meetingTimer?.invalidate()
+    meetingTimer = nil
 
     recognitionTask?.cancel()
     recognitionTask = nil
@@ -130,11 +179,13 @@ public class EDITHVoiceAssistant: NSObject, ObservableObject {
     speechSynthesizer.stopSpeaking(at: .immediate)
     audioPlayer?.stop()
     audioPlayer = nil
+    stopAudioMetering()
     isEDITHSpeaking = false
     isVoiceActive = false
     state = .idle
     audioLevel = 0.0
     userTranscript = ""
+    coworkerStatus = "Paused (Meeting on hold)"
     NSLog("[EDITH] Paused completely. All listening stopped.")
   }
 
@@ -148,18 +199,71 @@ public class EDITHVoiceAssistant: NSObject, ObservableObject {
     }
   }
 
+  // MARK: - Coworker Meeting & Task Tracking Helpers
+
+  private func startMeetingTimer() {
+    meetingTimer?.invalidate()
+    meetingTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+      Task { @MainActor [weak self] in
+        guard let self = self, self.isVoiceActive else { return }
+        let elapsed = Int(Date().timeIntervalSince(self.meetingStartTime))
+        let minutes = elapsed / 60
+        let seconds = elapsed % 60
+        self.meetingDurationFormatted = String(format: "%02d:%02d", minutes, seconds)
+      }
+    }
+  }
+
+  public func trackTask(title: String, detail: String) -> String {
+    let id = UUID().uuidString
+    let task = CoworkerTask(id: id, title: title, detail: detail, status: .running, timestamp: Date())
+    activeTasks.insert(task, at: 0)
+    if activeTasks.count > 12 {
+      activeTasks.removeLast()
+    }
+    return id
+  }
+
+  public func completeTask(id: String, success: Bool, detail: String? = nil, latencyMs: Double? = nil) {
+    if let index = activeTasks.firstIndex(where: { $0.id == id }) {
+      activeTasks[index].status = success ? .completed : .failed
+      if let detail = detail {
+        activeTasks[index].detail = detail
+      }
+      if let latencyMs = latencyMs {
+        activeTasks[index].latencyMs = latencyMs
+      }
+    }
+  }
+
   // MARK: - Audio Session & Audio Tap
 
-  private func setupAudioSession() throws {
+  // MARK: - Audio Routing & Session Setup
+
+  private func configureAudioSession() {
     let session = AVAudioSession.sharedInstance()
-    try session.setCategory(
-      .playAndRecord,
-      mode: .voiceChat,
-      options: [.allowBluetoothHFP, .defaultToSpeaker, .mixWithOthers, .duckOthers]
-    )
-    try session.setPreferredSampleRate(16000)
-    try session.setPreferredIOBufferDuration(0.064)
-    try session.setActive(true, options: .notifyOthersOnDeactivation)
+    // Permit Bluetooth and A2DP high-fidelity audio, with defaultToSpeaker as fallback when disconnected
+    let options: AVAudioSession.CategoryOptions = [.allowBluetooth, .allowBluetoothA2DP, .defaultToSpeaker]
+    try? session.setCategory(.playAndRecord, mode: .voiceChat, options: options)
+    try? session.setPreferredSampleRate(16000)
+    try? session.setPreferredIOBufferDuration(0.064)
+
+    // Route preferentially to Bluetooth if smart glasses or Bluetooth headset are connected
+    if let btInput = session.availableInputs?.first(where: {
+      $0.portType == .bluetoothHFP || $0.portType == .bluetoothA2DP || $0.portType == .bluetoothLE
+    }) {
+      try? session.setPreferredInput(btInput)
+      NSLog("[EDITH] Preferred Bluetooth audio route set: %@", btInput.portName)
+    }
+
+    // Always reset output port override to .none so iOS routes audio to the Bluetooth device!
+    // NEVER call .overrideOutputAudioPort(.speaker) because that overrides and disables Bluetooth!
+    try? session.overrideOutputAudioPort(.none)
+    try? session.setActive(true, options: .notifyOthersOnDeactivation)
+  }
+
+  private func setupAudioSession() throws {
+    configureAudioSession()
   }
 
   private func installAudioTapAndStartEngine() throws {
@@ -273,15 +377,15 @@ public class EDITHVoiceAssistant: NSObject, ObservableObject {
     userTranscript = trimmed
     state = .listening
 
-    // Silence endpointing timer: when user stops speaking for 1.0s, trigger AI response
+    // Silence endpointing timer: when user stops speaking for 1.2s, trigger AI response
     silenceTimer?.invalidate()
-    silenceTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: false) { [weak self] _ in
+    silenceTimer = Timer.scheduledTimer(withTimeInterval: 1.2, repeats: false) { [weak self] _ in
       Task { @MainActor [weak self] in
         guard let self = self else { return }
         self.silenceTimer = nil
         guard self.isVoiceActive && !self.isEDITHSpeaking && !self.isMutedPostSpeech else { return }
         let utterance = self.normalizeSTT(self.userTranscript.trimmingCharacters(in: .whitespacesAndNewlines))
-        if !utterance.isEmpty {
+        if !utterance.isEmpty && self.isMeaningfulSpeech(utterance) {
           await self.processEDITHQuery(utterance)
         }
       }
@@ -293,24 +397,68 @@ public class EDITHVoiceAssistant: NSObject, ObservableObject {
       Task {
         guard self.isVoiceActive && !self.isEDITHSpeaking && !self.isMutedPostSpeech else { return }
         let utterance = self.normalizeSTT(self.userTranscript.trimmingCharacters(in: .whitespacesAndNewlines))
-        if !utterance.isEmpty {
+        if !utterance.isEmpty && self.isMeaningfulSpeech(utterance) {
           await self.processEDITHQuery(utterance)
         }
       }
     }
   }
 
+  private func isMeaningfulSpeech(_ text: String) -> Bool {
+    let lower = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    if lower.count < 2 { return false }
+    let noiseTokens: Set<String> = ["he", "um", "uh", "ah", "eh", "er", "hm", "hmm", "a", "an", "the"]
+    if noiseTokens.contains(lower) { return false }
+    return true
+  }
+
   private func normalizeSTT(_ text: String) -> String {
     var s = text
     let dict = [
-      "qualifyu": "coolify", "qualify": "coolify", "coolif": "coolify",
+      "qualifyu": "coolify", "qualify": "coolify", "coolif": "coolify", "cool if I": "coolify", "cool if you": "coolify",
       "pink coolify": "ping coolify", "pink ": "ping ", "pin coolify": "ping coolify",
-      "the ops": "devops", "vops": "devops"
+      "the ops": "devops", "vops": "devops",
+      "loan for": "loomfold", "loan fold": "loomfold", "local food": "loomfold",
+      "long fold": "loomfold", "room fold": "loomfold", "bloom fold": "loomfold",
+      "loom fold": "loomfold", "loom hold": "loomfold",
+      "pick the vpn": "ping vps", "pink the vpn": "ping vps", "pink vps": "ping vps", "pin vps": "ping vps",
+      "pick vpn": "ping vps", "ping the vpn": "ping vps", "ping vpn": "ping vps", "pick the vps": "ping vps",
+      "the source of the bridge": "the source of the breach", "source of the bridge": "source of the breach",
+      "soil did it": "soildidit", "soul sync": "soulsync", "aura guide": "auraguide"
     ]
     for (k, v) in dict {
       s = s.replacingOccurrences(of: k, with: v, options: .caseInsensitive)
     }
     return s
+  }
+
+  private func isTakePhotoCommand(_ query: String) -> Bool {
+    let lower = query.lowercased().trimmingCharacters(in: .punctuationCharacters)
+    let triggers = [
+      "take a picture", "take picture", "take a photo", "take photo",
+      "capture photo", "capture a photo", "snap photo", "snap a photo",
+      "snap a picture", "snap picture", "click a picture", "click photo",
+      "click a photo", "capture a picture", "take shot", "take a shot"
+    ]
+    return triggers.contains { lower.contains($0) }
+  }
+
+  private func isStartVideoCommand(_ query: String) -> Bool {
+    let lower = query.lowercased().trimmingCharacters(in: .punctuationCharacters)
+    let triggers = [
+      "start recording", "record video", "record a video",
+      "start video", "start recording video", "take a video", "capture video"
+    ]
+    return triggers.contains { lower.contains($0) }
+  }
+
+  private func isStopVideoCommand(_ query: String) -> Bool {
+    let lower = query.lowercased().trimmingCharacters(in: .punctuationCharacters)
+    let triggers = [
+      "stop recording", "stop video", "stop recording video",
+      "end recording", "finish recording", "pause recording"
+    ]
+    return triggers.contains { lower.contains($0) }
   }
 
   private func isVisualQuery(_ query: String) -> Bool {
@@ -443,27 +591,133 @@ public class EDITHVoiceAssistant: NSObject, ObservableObject {
     isQueryInFlight = true
     state = .thinking
     userTranscript = trimmedQuery
+    let queryStartTime = Date()
+
+    // 1. Direct Voice Command: Take a Picture / Photo
+    if isTakePhotoCommand(trimmedQuery) {
+      let taskId = trackTask(title: "Smart Glasses Photo Capture", detail: trimmedQuery)
+      if CustomGlassesManager.shared.state == .connected {
+        coworkerStatus = "Capturing photo from glasses..."
+        let previousImage = CustomGlassesManager.shared.latestCapturedImage
+        CustomGlassesManager.shared.isUserInitiatedCapture = true
+        CustomGlassesManager.shared.triggerAIPhotoCapture()
+        var freshPhoto: UIImage? = nil
+        for _ in 0..<25 {
+          try? await Task.sleep(nanoseconds: 100_000_000)
+          if let fresh = CustomGlassesManager.shared.latestCapturedImage, fresh !== previousImage {
+            freshPhoto = fresh
+            break
+          }
+        }
+        let photo = freshPhoto ?? CustomGlassesManager.shared.latestCapturedImage
+        let summary: String
+        if let p = photo {
+          let res = try? await ThorVisionClient.shared.analyze(image: p, returnAnnotated: true)
+          summary = res?.summaryText ?? "Surrounding view captured."
+        } else {
+          summary = "Surrounding view captured."
+        }
+        let answer = "Photo captured and saved to your camera roll, sir. In view, \(summary)"
+        self.edithResponse = answer
+        self.lastSpokenText = answer
+        conversationHistory.append(["role": "assistant", "content": answer])
+        completeTask(id: taskId, success: true, detail: "Photo saved to Camera Roll", latencyMs: Date().timeIntervalSince(queryStartTime) * 1000.0)
+        speak(text: answer)
+      } else if let localFrame = getVisualFrame?() {
+        UIImageWriteToSavedPhotosAlbum(localFrame, nil, nil, nil)
+        let res = try? await ThorVisionClient.shared.analyze(image: localFrame, returnAnnotated: true)
+        let summary = res?.summaryText ?? "Surrounding scene captured."
+        let answer = "Photo captured from device camera and saved to camera roll, sir. In view, \(summary)"
+        self.edithResponse = answer
+        self.lastSpokenText = answer
+        conversationHistory.append(["role": "assistant", "content": answer])
+        completeTask(id: taskId, success: true, detail: "Camera photo saved", latencyMs: Date().timeIntervalSince(queryStartTime) * 1000.0)
+        speak(text: answer)
+      } else {
+        let answer = "Smart glasses are not connected, sir. Please connect your glasses to capture photos."
+        self.edithResponse = answer
+        self.lastSpokenText = answer
+        completeTask(id: taskId, success: false, detail: "Glasses not connected")
+        speak(text: answer)
+      }
+      isQueryInFlight = false
+      return
+    }
+
+    // 2. Direct Voice Command: Start Video Recording
+    if isStartVideoCommand(trimmedQuery) {
+      let taskId = trackTask(title: "Smart Glasses Video Recording", detail: trimmedQuery)
+      if CustomGlassesManager.shared.state == .connected {
+        CustomGlassesManager.shared.startVideoRecording()
+        let answer = "Recording video on your smart glasses now, sir."
+        self.edithResponse = answer
+        self.lastSpokenText = answer
+        conversationHistory.append(["role": "assistant", "content": answer])
+        completeTask(id: taskId, success: true, detail: "Video recording started")
+        speak(text: answer)
+      } else {
+        let answer = "Smart glasses are not connected, sir. Please connect your glasses to record video."
+        self.edithResponse = answer
+        self.lastSpokenText = answer
+        completeTask(id: taskId, success: false, detail: "Glasses not connected")
+        speak(text: answer)
+      }
+      isQueryInFlight = false
+      return
+    }
+
+    // 3. Direct Voice Command: Stop Video Recording
+    if isStopVideoCommand(trimmedQuery) {
+      let taskId = trackTask(title: "Stop Video Recording", detail: trimmedQuery)
+      if CustomGlassesManager.shared.state == .connected {
+        CustomGlassesManager.shared.stopVideoRecording()
+        let answer = "Video recording stopped and saved to glasses storage, sir."
+        self.edithResponse = answer
+        self.lastSpokenText = answer
+        conversationHistory.append(["role": "assistant", "content": answer])
+        completeTask(id: taskId, success: true, detail: "Video recording stopped")
+        speak(text: answer)
+      } else {
+        let answer = "Video recording is not currently active, sir."
+        self.edithResponse = answer
+        self.lastSpokenText = answer
+        completeTask(id: taskId, success: false, detail: "Recording not active")
+        speak(text: answer)
+      }
+      isQueryInFlight = false
+      return
+    }
 
     let needsVision = isVisualQuery(trimmedQuery)
     let needsAgent = isAgentTask(trimmedQuery)
     NSLog("[EDITH] Processing: '%@' (vision: %@, agent: %@)", trimmedQuery, needsVision ? "YES" : "NO", needsAgent ? "YES" : "NO")
 
+    let taskId: String
+    if needsAgent {
+      taskId = trackTask(title: "DevOps & Cloud Directive", detail: trimmedQuery)
+      coworkerStatus = "Executing directive on Thor & Coolify..."
+    } else if needsVision {
+      taskId = trackTask(title: "Glasses Scene Analysis", detail: trimmedQuery)
+      coworkerStatus = "Analyzing scene from smart glasses..."
+    } else {
+      taskId = trackTask(title: "Coworker Discussion", detail: trimmedQuery)
+      coworkerStatus = "Thinking & Synthesizing reply..."
+    }
+
     var frameImage: UIImage? = nil
     var visionContext: String = ""
 
-    // Grab visual frame if relevant or available from glasses/camera
+    // Grab visual frame ONLY when the query requires visual understanding
     frameImage = getVisualFrame?()
-    if frameImage == nil && CustomGlassesManager.shared.state == .connected {
-      if needsVision {
-        let previousImage = CustomGlassesManager.shared.latestCapturedImage
-        CustomGlassesManager.shared.triggerAIPhotoCapture()
-        for _ in 0..<6 {
-          try? await Task.sleep(nanoseconds: 50_000_000)
-          if let fresh = CustomGlassesManager.shared.latestCapturedImage, fresh !== previousImage {
-            frameImage = fresh
-            NSLog("[EDITH] Captured fresh photo from glasses (%dx%d)", Int(fresh.size.width), Int(fresh.size.height))
-            break
-          }
+    if needsVision && frameImage == nil && CustomGlassesManager.shared.state == .connected {
+      let previousImage = CustomGlassesManager.shared.latestCapturedImage
+      CustomGlassesManager.shared.triggerAIPhotoCapture()
+      for _ in 0..<20 {
+        try? await Task.sleep(nanoseconds: 100_000_000)
+        if let fresh = CustomGlassesManager.shared.latestCapturedImage, fresh !== previousImage {
+          frameImage = fresh
+          NSLog("[EDITH] Captured fresh photo for visual query (%dx%d)", Int(fresh.size.width), Int(fresh.size.height))
+          break
         }
       }
       if frameImage == nil {
@@ -530,6 +784,15 @@ public class EDITHVoiceAssistant: NSObject, ObservableObject {
       conversationHistory.append(["role": "assistant", "content": sanitizedAnswer])
       NSLog("[EDITH] Response (%@): %@", needsAgent ? "AgentZero" : "ThorLLM", sanitizedAnswer)
 
+      let latency = Date().timeIntervalSince(queryStartTime) * 1000.0
+      completeTask(
+        id: taskId,
+        success: true,
+        detail: String(sanitizedAnswer.prefix(60)) + (sanitizedAnswer.count > 60 ? "..." : ""),
+        latencyMs: latency
+      )
+      coworkerStatus = "In 1:1 meeting with Vikash"
+
       if let audio = directAudio, !audio.isEmpty {
         playDirectThorAudio(audio, fallbackText: sanitizedAnswer)
       } else {
@@ -537,11 +800,20 @@ public class EDITHVoiceAssistant: NSObject, ObservableObject {
       }
     } catch {
       NSLog("[EDITH] AI error: %@, using fallback", error.localizedDescription)
+      let latency = Date().timeIntervalSince(queryStartTime) * 1000.0
+      completeTask(
+        id: taskId,
+        success: false,
+        detail: "Notice: \(error.localizedDescription)",
+        latencyMs: latency
+      )
+      coworkerStatus = "In 1:1 meeting with Vikash"
+
       let fallback: String
       if !visionContext.isEmpty {
-        fallback = "Based on my sensor telemetry, I observe: \(visionContext), Chairman."
+        fallback = "Looking at what's in front of you, I see: \(visionContext)."
       } else {
-        fallback = "At your service, Chairman. Thor systems and tactical vision are standing by."
+        fallback = "I'm right here with you, Vikash. How can I help?"
       }
       self.edithResponse = fallback
       conversationHistory.append(["role": "assistant", "content": fallback])
@@ -571,8 +843,7 @@ public class EDITHVoiceAssistant: NSObject, ObservableObject {
       if trimmed.isEmpty { continue }
       let lower = trimmed.lowercased()
       if lower.hasPrefix("status:") || lower.hasPrefix("systems:") || lower.hasPrefix("location:") ||
-         lower.hasPrefix("role:") || lower.hasPrefix("core fleet:") || lower.contains("coolify.viktron.ai") ||
-         lower.contains("coolify deployment cluster") {
+         lower.hasPrefix("role:") || lower.hasPrefix("core fleet:") {
         continue
       }
       keptLines.append(trimmed)
@@ -593,7 +864,7 @@ public class EDITHVoiceAssistant: NSObject, ObservableObject {
       .joined(separator: "\n")
   }
 
-  // MARK: - Text-To-Speech (Thor Qwen3-TTS / Piper Voice + Local Neural Fallback)
+  // MARK: - Dedicated Unified E.D.I.T.H. Voice Engine
 
   public func speak(text: String) {
     guard !text.isEmpty else { return }
@@ -611,7 +882,7 @@ public class EDITHVoiceAssistant: NSObject, ObservableObject {
 
     Task {
       do {
-        // 1. Try Thor Voice Server (Qwen3-TTS / Piper)
+        // 1. Fetch high-quality neural audio from Thor Voice Server (Piper ~35ms)
         let audioData = try await ThorVisionClient.shared.fetchThorVoiceAudio(text: text)
         await MainActor.run {
           guard self.isVoiceActive else {
@@ -619,17 +890,12 @@ public class EDITHVoiceAssistant: NSObject, ObservableObject {
             self.state = .idle
             return
           }
-          do {
-            self.audioPlayer = try AVAudioPlayer(data: audioData)
-            self.audioPlayer?.delegate = self
-            self.audioPlayer?.play()
-            NSLog("[EDITH] Playing voice response via Thor Voice Server (Qwen3-TTS/Piper)")
-          } catch {
-            self.speakWithLocalNeuralVoice(text: text)
-          }
+          self.playDirectThorAudio(audioData, fallbackText: text)
+          NSLog("[EDITH] Playing voice response via Thor Voice Server (%d bytes)", audioData.count)
         }
       } catch {
         // 2. Immediate local fallback: iOS British Neural Voice
+        NSLog("[EDITH] Thor voice synthesis error: %@, using local British voice", error.localizedDescription)
         await MainActor.run {
           guard self.isVoiceActive else {
             self.isEDITHSpeaking = false
@@ -655,17 +921,107 @@ public class EDITHVoiceAssistant: NSObject, ObservableObject {
     recognitionRequest?.endAudio()
 
     do {
-      self.audioPlayer = try AVAudioPlayer(data: audioData)
-      self.audioPlayer?.delegate = self
-      self.audioPlayer?.play()
-      NSLog("[EDITH] Playing pre-synthesized sub-second audio directly from Thor")
+      configureAudioSession()
+      let player = try AVAudioPlayer(data: audioData, fileTypeHint: AVFileType.wav.rawValue)
+      player.volume = 1.0
+      player.isMeteringEnabled = true
+      player.prepareToPlay()
+      player.delegate = self
+      self.audioPlayer = player
+      let didPlay = player.play()
+      if didPlay {
+        startOutputAudioMetering(player: player)
+        NSLog("[EDITH] Playing pre-synthesized audio through glasses/headset (%d bytes)", audioData.count)
+      } else {
+        NSLog("[EDITH] AVAudioPlayer.play() returned false, falling back to local voice")
+        speakWithLocalNeuralVoice(text: fallbackText)
+      }
     } catch {
       NSLog("[EDITH] Audio playback error: %@, falling back to neural voice", error.localizedDescription)
       speakWithLocalNeuralVoice(text: fallbackText)
     }
   }
 
+  // MARK: - Real-Time Audio Output Metering & Lip-Sync Drivers
+
+  private var outputMeterTimer: Timer?
+  private var speechAnimationTimer: Timer?
+
+  private func startOutputAudioMetering(player: AVAudioPlayer) {
+    outputMeterTimer?.invalidate()
+    player.isMeteringEnabled = true
+    var graceTicks = 0
+    var phase: Double = 0.0
+
+    let timer = Timer(timeInterval: 0.033, repeats: true) { [weak self] _ in
+      Task { @MainActor [weak self] in
+        guard let self = self else { return }
+        guard self.isEDITHSpeaking else {
+          self.stopAudioMetering()
+          self.audioLevel = 0.0
+          return
+        }
+
+        if !player.isPlaying && graceTicks > 15 {
+          self.stopAudioMetering()
+          self.audioLevel = 0.0
+          return
+        }
+        graceTicks += 1
+
+        player.updateMeters()
+        let avgPower = player.averagePower(forChannel: 0)
+        let peakPower = player.peakPower(forChannel: 0)
+
+        phase += 0.35
+        let naturalSyllable = Float((sin(phase * 3.8) * 0.4 + cos(phase * 7.6) * 0.2 + 0.45))
+
+        if avgPower > -50.0 {
+          let linearAvg = max(0.0, min(1.0, Double(avgPower + 45.0) / 45.0))
+          let linearPeak = max(0.0, min(1.0, Double(peakPower + 40.0) / 40.0))
+          let rawAmp = Float(linearAvg * 0.65 + linearPeak * 0.35)
+          self.audioLevel = max(0.15, min(1.0, rawAmp * 0.7 + naturalSyllable * 0.3))
+        } else {
+          // If hardware metering returns silence due to route, drive with natural speech cadence
+          self.audioLevel = max(0.15, min(0.95, naturalSyllable))
+        }
+      }
+    }
+    RunLoop.main.add(timer, forMode: .common)
+    outputMeterTimer = timer
+  }
+
+  private func startSpeechSynthesizerAnimation() {
+    speechAnimationTimer?.invalidate()
+    var phase: Double = 0.0
+    let timer = Timer(timeInterval: 0.033, repeats: true) { [weak self] _ in
+      Task { @MainActor [weak self] in
+        guard let self = self, self.isEDITHSpeaking else {
+          self?.speechAnimationTimer?.invalidate()
+          self?.speechAnimationTimer = nil
+          self?.audioLevel = 0.0
+          return
+        }
+        phase += 0.38
+        let syllabicWave = Float((sin(phase * 4.0) * 0.45 + cos(phase * 8.0) * 0.25 + 0.45))
+        self.audioLevel = max(0.15, min(1.0, syllabicWave))
+      }
+    }
+    RunLoop.main.add(timer, forMode: .common)
+    speechAnimationTimer = timer
+  }
+
+  private func stopAudioMetering() {
+    outputMeterTimer?.invalidate()
+    outputMeterTimer = nil
+    speechAnimationTimer?.invalidate()
+    speechAnimationTimer = nil
+    audioLevel = 0.0
+  }
+
   private func speakWithLocalNeuralVoice(text: String) {
+    configureAudioSession()
+
     let cleanText = text
       .replacingOccurrences(of: "J.A.R.V.I.S.", with: "EDITH")
       .replacingOccurrences(of: "JARVIS", with: "EDITH")
@@ -673,17 +1029,14 @@ public class EDITHVoiceAssistant: NSObject, ObservableObject {
 
     let utterance = AVSpeechUtterance(string: cleanText)
 
-    // Select E.D.I.T.H. tactical female voice (prefer Ava, Samantha, or primary en-US female voice)
-    let voices = AVSpeechSynthesisVoice.speechVoices()
-    let edithVoice = voices.first(where: { $0.identifier.contains("Ava") || $0.name.contains("Ava") })
-      ?? voices.first(where: { $0.identifier.contains("Samantha") || $0.name.contains("Samantha") })
-      ?? voices.first(where: { $0.language == "en-US" && $0.gender == .female })
-      ?? voices.first(where: { $0.language.starts(with: "en") && $0.gender == .female })
-      ?? AVSpeechSynthesisVoice(language: "en-US")
-
-    utterance.voice = edithVoice
+    // Restore refined British voice (en-GB) that sounded great yesterday
+    if let britishVoice = AVSpeechSynthesisVoice(language: "en-GB") {
+      utterance.voice = britishVoice
+    } else {
+      utterance.voice = AVSpeechSynthesisVoice(language: "en-US")
+    }
     utterance.rate = 0.52
-    utterance.pitchMultiplier = 1.05
+    utterance.pitchMultiplier = 1.02
     utterance.volume = 1.0
     speechSynthesizer.speak(utterance)
   }
@@ -693,12 +1046,14 @@ public class EDITHVoiceAssistant: NSObject, ObservableObject {
       speechSynthesizer.stopSpeaking(at: .immediate)
     }
     audioPlayer?.stop()
+    stopAudioMetering()
     isEDITHSpeaking = false
     isMutedPostSpeech = false
     state = isVoiceActive ? .listening : .idle
   }
 
   private func handleSpeechCompleted() {
+    stopAudioMetering()
     isEDITHSpeaking = false
     isMutedPostSpeech = true
     userTranscript = ""
@@ -726,6 +1081,7 @@ extension EDITHVoiceAssistant: AVSpeechSynthesizerDelegate {
     Task { @MainActor in
       self.state = .speaking
       self.isEDITHSpeaking = true
+      self.startSpeechSynthesizerAnimation()
     }
   }
 

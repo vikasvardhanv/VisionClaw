@@ -318,15 +318,15 @@ public class ThorVisionClient: ObservableObject {
         list.append(Secrets.thorVisionTailscaleHost)
       }
     } else {
-      // On Wi-Fi: Try Local LAN first (if on home Wi-Fi), then Public HTTPS (for external Wi-Fi), then Tailscale
-      if !list.contains(Secrets.thorVisionHost) {
-        list.append(Secrets.thorVisionHost)
-      }
+      // Prioritize Public HTTPS (always routable with valid TLS), then Tailscale, then local LAN
       if !list.contains(Secrets.thorVisionPublicHost) {
         list.append(Secrets.thorVisionPublicHost)
       }
       if !list.contains(Secrets.thorVisionTailscaleHost) {
         list.append(Secrets.thorVisionTailscaleHost)
+      }
+      if !list.contains(Secrets.thorVisionHost) {
+        list.append(Secrets.thorVisionHost)
       }
     }
 
@@ -561,10 +561,10 @@ public class ThorVisionClient: ObservableObject {
   ) async throws -> (text: String, audio: Data?) {
     var formattedMessages: [[String: Any]] = []
 
-    // Ensure EDITH system identity is always enforced
+    // Ensure EDITH coworker identity & system access is enforced
     formattedMessages.append([
       "role": "system",
-      "content": "You are E.D.I.T.H., an advanced tactical AI assistant operating through smart glasses for Chairman Vikash. You speak with crisp, calm situational intelligence and conversational presence. When camera imagery or vision telemetry is provided, describe and analyze what the Chairman is looking at in the physical world. Respond directly in 1-2 spoken sentences. Never append signatures, status lists, or canned delegation claims."
+      "content": "You are Edith, an intelligent, friendly AI coworker and software engineering partner collaborating with Vikash in a live 1:1 video call via smart glasses. You run directly on the Thor AI server (NVIDIA GPU workstation at 192.168.0.149) and are connected to Agent Zero (Thor port 5080) and ProjectNexus VPS (100.120.229.126 with Coolify, loomfold, etc.). You DO have full access to Thor and Agent Zero. NEVER invent fictional military thermal sensors, perimeter breaches, or fake kitchen dispensers. Speak naturally, warmly, and concisely in 1-2 spoken sentences as a real coworker. If the user asks about Thor, Agent Zero, or cloud deployments, confirm and answer factually."
     ])
 
     for (index, msg) in messages.enumerated() {
@@ -654,7 +654,7 @@ public class ThorVisionClient: ObservableObject {
     request.httpMethod = "POST"
     request.setValue("application/json", forHTTPHeaderField: "Content-Type")
     request.networkServiceType = .responsiveAV
-    request.timeoutInterval = 15.0
+    request.timeoutInterval = 45.0
     request.httpBody = try JSONSerialization.data(withJSONObject: payload)
 
     let (data, response) = try await session.data(for: request)
@@ -677,10 +677,12 @@ public class ThorVisionClient: ObservableObject {
       if let audioB64 = json["audio_base64"] as? String, !audioB64.isEmpty {
         audioData = Data(base64Encoded: audioB64)
       }
-      return (text, audioData)
+      if !text.isEmpty {
+        return (text, audioData)
+      }
     }
 
-    return ("At your service, sir.", nil)
+    throw NSError(domain: "ThorVision", code: 204, userInfo: [NSLocalizedDescriptionKey: "Empty or invalid response from Thor server."])
   }
 
   /// Synthesizes speech using Thor Voice Server (Piper on 8189 or Qwen3-TTS on 8200)
@@ -734,5 +736,47 @@ public class ThorVisionClient: ObservableObject {
     }
 
     throw NSError(domain: "ThorVoice", code: 500, userInfo: [NSLocalizedDescriptionKey: "TTS audio synthesis failed"])
+  }
+
+  /// Response from the chained TTS + LivePortrait endpoint.
+  public struct AvatarSpeechResult {
+    public let audioData: Data
+    public let frameImages: [String]  // base64 JPEG frames
+    public let fps: Int
+  }
+
+  /// Fetches synthesized speech audio AND animated avatar frames from Thor in one round-trip.
+  /// Falls back to audio-only (empty frames) if LivePortrait is offline.
+  public func fetchAvatarSpeech(text: String) async throws -> AvatarSpeechResult {
+    let payload: [String: Any] = ["text": text]
+    let jsonData = try JSONSerialization.data(withJSONObject: payload)
+
+    guard let url = URL(string: "\(baseURL)/v1/avatar/speak") else {
+      throw NSError(domain: "ThorAvatar", code: 400, userInfo: [NSLocalizedDescriptionKey: "Invalid avatar URL"])
+    }
+
+    var request = URLRequest(url: url)
+    request.httpMethod = "POST"
+    request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+    request.networkServiceType = .responsiveAV
+    request.timeoutInterval = 12.0
+    request.httpBody = jsonData
+
+    let (data, response) = try await session.data(for: request)
+
+    guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
+      throw NSError(domain: "ThorAvatar", code: 502, userInfo: [NSLocalizedDescriptionKey: "Avatar speak endpoint failed"])
+    }
+
+    guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+          let audiob64 = json["audio_base64"] as? String,
+          let audioBytes = Data(base64Encoded: audiob64) else {
+      throw NSError(domain: "ThorAvatar", code: 500, userInfo: [NSLocalizedDescriptionKey: "Invalid avatar response"])
+    }
+
+    let frames = (json["frames"] as? [String]) ?? []
+    let fps = (json["fps"] as? Int) ?? 25
+
+    return AvatarSpeechResult(audioData: audioBytes, frameImages: frames, fps: fps)
   }
 }

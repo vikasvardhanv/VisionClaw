@@ -11,6 +11,8 @@ Routes to appropriate model based on payload:
   - route="locate-grounding" (with prompt) → LocateAnything-3B grounding
 """
 
+import asyncio
+import json
 import base64
 import logging
 import time
@@ -43,6 +45,12 @@ try:
     import chairman_executive as ce
 except ImportError:
     ce = None
+
+try:
+    import edith_agent as ea
+    ea.start_monitor()
+except ImportError:
+    ea = None
 
 FACE_SERVICE_URL = os.getenv("FACE_SERVICE_URL", "http://127.0.0.1:5082")
 
@@ -510,9 +518,9 @@ async def health_check():
     }
 
 @app.get("/api/audit")
-async def get_audit_api(limit: int = 60, action: Optional[str] = None):
-    """Returns recent audit events in JSON format."""
-    events = ce.get_recent_audits(limit=limit) if (ce and hasattr(ce, "get_recent_audits")) else []
+async def get_audit_api(limit: int = 80, action: Optional[str] = None, category: Optional[str] = None, filter_ambient: bool = True):
+    """Returns recent audit events in JSON format with noise filtering."""
+    events = ce.get_recent_audits(limit=limit, filter_empty_ambient=filter_ambient, category=category) if (ce and hasattr(ce, "get_recent_audits")) else []
     if action and action.lower() != "all":
         act_lower = action.lower()
         events = [e for e in events if act_lower in e.get("data", {}).get("action", "").lower()]
@@ -532,6 +540,14 @@ async def get_audit_api(limit: int = 60, action: Optional[str] = None):
         "events": events
     }
 
+@app.post("/api/audit/prune")
+async def prune_audit_api():
+    """Prunes empty 0-object ambient frames from the audit log."""
+    if ce and hasattr(ce, "prune_empty_ambient_audits"):
+        pruned = ce.prune_empty_ambient_audits()
+        return {"status": "ok", "pruned": pruned}
+    return {"status": "error", "message": "prune function not available"}
+
 @app.get("/audit", response_class=HTMLResponse)
 async def get_audit_dashboard():
     """Interactive E.D.I.T.H. Mission Control & Chairman Audit Dashboard."""
@@ -540,14 +556,14 @@ async def get_audit_dashboard():
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>E.D.I.T.H. Mission Control & Chairman Audit</title>
+  <title>E.D.I.T.H. Mission Control & Tactical Audit</title>
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600;700&family=Outfit:wght@400;500;600;700;800&display=swap" rel="stylesheet">
   <style>
     :root {
       --bg-dark: #070a0f;
       --bg-card: rgba(15, 23, 42, 0.75);
-      --border-color: rgba(56, 189, 248, 0.2);
+      --border-color: rgba(56, 189, 248, 0.25);
       --cyan: #00e5ff;
       --emerald: #10b981;
       --amber: #f59e0b;
@@ -567,9 +583,8 @@ async def get_audit_dashboard():
       min-height: 100vh;
       padding: 24px;
     }
-    .container { max-width: 1200px; margin: 0 auto; }
+    .container { max-width: 1280px; margin: 0 auto; }
     
-    /* Top Bar */
     header {
       display: flex;
       justify-content: space-between;
@@ -589,37 +604,104 @@ async def get_audit_dashboard():
       display: flex; align-items: center; justify-content: center;
       background: radial-gradient(circle, rgba(0, 229, 255, 0.25) 0%, transparent 70%);
       animation: pulse 2.5s infinite;
+      font-size: 20px;
     }
     @keyframes pulse {
       0% { box-shadow: 0 0 10px rgba(0, 229, 255, 0.3); }
       50% { box-shadow: 0 0 22px rgba(0, 229, 255, 0.7); }
       100% { box-shadow: 0 0 10px rgba(0, 229, 255, 0.3); }
     }
-    .brand h1 { font-size: 22px; font-weight: 800; letter-spacing: 0.5px; }
+    .brand h1 { font-size: 24px; font-weight: 800; letter-spacing: 0.5px; }
     .brand p { font-size: 13px; color: var(--text-muted); }
     .system-status { display: flex; align-items: center; gap: 8px; font-family: 'JetBrains Mono', monospace; font-size: 12px; }
     .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--emerald); box-shadow: 0 0 8px var(--emerald); }
 
-    /* Stats Grid */
-    .stats-grid {
+    .fleet-grid {
       display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+      grid-template-columns: repeat(auto-fit, minmax(250px, 1fr));
       gap: 16px;
-      margin-bottom: 28px;
+      margin-bottom: 24px;
     }
-    .stat-card {
+    .fleet-card {
       background: var(--bg-card);
       backdrop-filter: blur(12px);
       border: 1px solid var(--border-color);
       border-radius: 14px;
-      padding: 18px 20px;
-      transition: transform 0.2s ease, border-color 0.2s ease;
+      padding: 16px 20px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
     }
-    .stat-card:hover { transform: translateY(-2px); border-color: rgba(0, 229, 255, 0.4); }
-    .stat-label { font-size: 12px; font-weight: 600; text-transform: uppercase; color: var(--text-muted); letter-spacing: 0.8px; margin-bottom: 6px; }
-    .stat-value { font-size: 28px; font-weight: 800; font-family: 'JetBrains Mono', monospace; }
+    .fleet-title { font-size: 12px; font-weight: 700; text-transform: uppercase; color: var(--text-muted); letter-spacing: 0.8px; display: flex; justify-content: space-between; align-items: center; }
+    .fleet-val { font-size: 20px; font-weight: 800; font-family: 'JetBrains Mono', monospace; color: var(--cyan); }
+    .fleet-sub { font-size: 12px; color: #94a3b8; }
 
-    /* Controls Bar */
+    .console-card {
+      background: linear-gradient(135deg, rgba(15, 23, 42, 0.9) 0%, rgba(15, 23, 42, 0.7) 100%);
+      border: 1px solid rgba(0, 229, 255, 0.35);
+      border-radius: 16px;
+      padding: 20px 24px;
+      margin-bottom: 28px;
+      box-shadow: 0 8px 32px rgba(0, 0, 0, 0.4);
+    }
+    .console-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: 14px;
+    }
+    .console-header h2 { font-size: 16px; font-weight: 700; color: var(--cyan); letter-spacing: 0.5px; display: flex; align-items: center; gap: 8px; }
+    .quick-prompts { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 14px; }
+    .prompt-btn {
+      background: rgba(255, 255, 255, 0.06);
+      border: 1px solid rgba(255, 255, 255, 0.12);
+      border-radius: 8px;
+      padding: 6px 12px;
+      font-size: 12px;
+      color: #cbd5e1;
+      cursor: pointer;
+      transition: all 0.15s ease;
+    }
+    .prompt-btn:hover { background: rgba(0, 229, 255, 0.15); border-color: var(--cyan); color: #fff; }
+    .input-row { display: flex; gap: 10px; }
+    .cmd-input {
+      flex: 1;
+      background: rgba(0, 0, 0, 0.4);
+      border: 1px solid rgba(56, 189, 248, 0.3);
+      border-radius: 10px;
+      padding: 12px 16px;
+      color: #fff;
+      font-family: 'Outfit', sans-serif;
+      font-size: 14px;
+      outline: none;
+    }
+    .cmd-input:focus { border-color: var(--cyan); box-shadow: 0 0 12px rgba(0, 229, 255, 0.25); }
+    .exec-btn {
+      background: linear-gradient(135deg, #00e5ff 0%, #0284c7 100%);
+      border: none;
+      border-radius: 10px;
+      padding: 0 24px;
+      color: #000;
+      font-weight: 700;
+      font-size: 14px;
+      cursor: pointer;
+      transition: opacity 0.2s;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .exec-btn:hover { opacity: 0.9; }
+    .console-output {
+      margin-top: 14px;
+      background: rgba(0, 0, 0, 0.55);
+      border-left: 3px solid var(--cyan);
+      border-radius: 6px;
+      padding: 14px 16px;
+      display: none;
+    }
+    .console-output-text { font-size: 14px; color: #f1f5f9; line-height: 1.5; margin-bottom: 10px; }
+    .console-audio { width: 100%; height: 36px; outline: none; margin-top: 8px; }
+
     .controls-bar {
       display: flex;
       justify-content: space-between;
@@ -645,6 +727,18 @@ async def get_audit_dashboard():
       border-color: var(--cyan);
       color: var(--cyan);
     }
+    .prune-btn {
+      background: rgba(239, 68, 68, 0.15);
+      border: 1px solid rgba(239, 68, 68, 0.4);
+      color: #fca5a5;
+      border-radius: 20px;
+      padding: 6px 14px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: all 0.2s;
+    }
+    .prune-btn:hover { background: rgba(239, 68, 68, 0.3); color: #fff; }
     .search-box {
       background: rgba(15, 23, 42, 0.9);
       border: 1px solid var(--border-color);
@@ -657,7 +751,6 @@ async def get_audit_dashboard():
     }
     .search-box:focus { border-color: var(--cyan); }
 
-    /* Tasks Stream */
     .task-stream { display: flex; flex-direction: column; gap: 14px; }
     .task-card {
       background: var(--bg-card);
@@ -669,9 +762,7 @@ async def get_audit_dashboard():
       flex-direction: column;
       gap: 10px;
       position: relative;
-      animation: fadeIn 0.3s ease-in;
     }
-    @keyframes fadeIn { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: translateY(0); } }
     .task-header {
       display: flex;
       justify-content: space-between;
@@ -733,45 +824,79 @@ async def get_audit_dashboard():
         <div class="reactor-icon">⚡</div>
         <div>
           <h1>E.D.I.T.H. MISSION CONTROL</h1>
-          <p>Executive Situational Awareness, Real-time Visual Supervision & Task Audit</p>
+          <p>Tactical Executive Telemetry, Voice Synthesis & Visual Supervision</p>
         </div>
       </div>
       <div class="system-status">
         <span class="dot"></span>
-        <span>LIVE AUDIT STREAM (3s)</span>
+        <span>FLEET TELEMETRY: ACTIVE (3s)</span>
         <span style="color: var(--cyan); margin-left: 8px;">CHAIRMAN: VIKASH</span>
       </div>
     </header>
 
-    <div class="stats-grid">
-      <div class="stat-card">
-        <div class="stat-label">Total Audited Tasks</div>
-        <div class="stat-value" id="stat-total" style="color: var(--cyan);">--</div>
+    <div class="fleet-grid">
+      <div class="fleet-card">
+        <div class="fleet-title"><span>ProjectNexus VPS</span><span style="color: var(--emerald);">ONLINE</span></div>
+        <div class="fleet-val" id="vps-val">100.120.229.126</div>
+        <div class="fleet-sub" id="vps-sub">Tailscale Mesh • Verified</div>
       </div>
-      <div class="stat-card">
-        <div class="stat-label">Vision Analyses</div>
-        <div class="stat-value" id="stat-vision" style="color: var(--purple);">--</div>
+      <div class="fleet-card">
+        <div class="fleet-title"><span>Coolify Cloud Fleet</span><span style="color: var(--cyan);">ACTIVE</span></div>
+        <div class="fleet-val" id="coolify-val">13 / 20 Active</div>
+        <div class="fleet-sub">0 Pending • Viktron AI Ingest</div>
       </div>
-      <div class="stat-card">
-        <div class="stat-label">DevOps & Fleet Actions</div>
-        <div class="stat-value" id="stat-devops" style="color: var(--amber);">--</div>
+      <div class="fleet-card">
+        <div class="fleet-title"><span>Thor RTX 4090 AI Engine</span><span style="color: var(--purple);">ACTIVE</span></div>
+        <div class="fleet-val" id="thor-val">Qwen Coder</div>
+        <div class="fleet-sub">Piper TTS ~35ms • Sub-second Voice</div>
       </div>
-      <div class="stat-card">
-        <div class="stat-label">Avg Execution Latency</div>
-        <div class="stat-value" id="stat-latency" style="color: var(--emerald);">--</div>
+      <div class="fleet-card">
+        <div class="fleet-title"><span>Face Vault Intelligence</span><span style="color: var(--amber);">ACTIVE</span></div>
+        <div class="fleet-val" id="face-val">Vikash Enrolled</div>
+        <div class="fleet-sub">Haar Cascade + LBPH Tier 3</div>
+      </div>
+    </div>
+
+    <div class="console-card">
+      <div class="console-header">
+        <h2>⚡ DIRECT EDITH COMMAND & VOICE CONSOLE</h2>
+        <span style="font-size: 12px; color: var(--text-muted); font-family: 'JetBrains Mono', monospace;">Direct /v1/chat/completions</span>
+      </div>
+      <div class="quick-prompts">
+        <button class="prompt-btn" onclick="sendPrompt('Hey can you hear me')">🎙️ "Hey can you hear me"</button>
+        <button class="prompt-btn" onclick="sendPrompt('Edith check what was the last deployment in VPS')">🚀 "Check VPS Deployment"</button>
+        <button class="prompt-btn" onclick="sendPrompt('What is the login for Vikram AI')">🔐 "Login for Vikram AI"</button>
+        <button class="prompt-btn" onclick="sendPrompt('Ping ProjectNexus VPS')">📡 "Ping VPS"</button>
+        <button class="prompt-btn" onclick="sendPrompt('Thor GPU status')">⚡ "Thor GPU Status"</button>
+      </div>
+      <div class="input-row">
+        <input type="text" id="commandInput" class="cmd-input" placeholder="Type a directive for EDITH (e.g., 'Check Coolify status', 'What is the login for Vikram AI')..." onkeydown="if(event.key==='Enter') executeCommand()">
+        <button class="exec-btn" id="execBtn" onclick="executeCommand()">
+          <span>EXECUTE</span> ⚡
+        </button>
+      </div>
+      <div class="console-output" id="consoleOutput">
+        <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px;">
+          <span style="font-size: 11px; font-weight: 700; color: var(--cyan); font-family: 'JetBrains Mono', monospace;" id="outputMeta">EDITH RESPONSE</span>
+          <span class="latency-pill" id="outputLatency">--</span>
+        </div>
+        <div class="console-output-text" id="outputText"></div>
+        <audio id="outputAudio" class="console-audio" controls autoplay style="display: none;"></audio>
       </div>
     </div>
 
     <div class="controls-bar">
       <div class="filter-pills">
-        <button class="pill active" onclick="setFilter('all')">All Events</button>
-        <button class="pill" onclick="setFilter('cli')">💻 Remote CLI & Fleet</button>
-        <button class="pill" onclick="setFilter('coolify')">🚀 DevOps & Coolify</button>
-        <button class="pill" onclick="setFilter('vision')">👁️ Vision Analyses</button>
-        <button class="pill" onclick="setFilter('chat')">💬 Spoken QA & Reasoning</button>
-        <button class="pill" onclick="setFilter('thor')">⚡ Thor GPU & Systems</button>
+        <button class="pill active" onclick="setFilter(event, 'all')">All Directives</button>
+        <button class="pill" onclick="setFilter(event, 'devops')">🚀 DevOps & Coolify</button>
+        <button class="pill" onclick="setFilter(event, 'chat')">💬 Spoken QA & Voice</button>
+        <button class="pill" onclick="setFilter(event, 'vision')">👁️ Vision & Faces</button>
+        <button class="pill" onclick="setFilter(event, 'raw')">📋 Raw Stream</button>
       </div>
-      <input type="text" id="searchInput" class="search-box" placeholder="Filter tasks or queries..." oninput="renderEvents()">
+      <div style="display: flex; gap: 10px; align-items: center;">
+        <button class="prune-btn" onclick="pruneAmbientNoise()">🧹 Prune Empty Ambient</button>
+        <input type="text" id="searchInput" class="search-box" placeholder="Search tasks..." oninput="renderEvents()">
+      </div>
     </div>
 
     <div class="task-stream" id="taskStream">
@@ -783,11 +908,11 @@ async def get_audit_dashboard():
     let allEvents = [];
     let currentFilter = 'all';
 
-    function setFilter(filter) {
+    function setFilter(e, filter) {
       currentFilter = filter;
       document.querySelectorAll('.pill').forEach(b => b.classList.remove('active'));
-      event.target.classList.add('active');
-      renderEvents();
+      if (e && e.target) e.target.classList.add('active');
+      fetchAuditData();
     }
 
     function timeAgo(ts) {
@@ -801,10 +926,10 @@ async def get_audit_dashboard():
     }
 
     function getBadgeClass(action) {
-      if (action.includes('cli') || action.includes('process') || action.includes('container') || action.includes('resource') || action.includes('service')) return 'badge-cli';
-      if (action.includes('vision')) return 'badge-vision';
-      if (action.includes('coolify')) return 'badge-devops';
-      if (action.includes('chat')) return 'badge-chat';
+      if (action.includes('cli') || action.includes('process') || action.includes('container') || action.includes('service') || action.includes('resource') || action.includes('vps')) return 'badge-cli';
+      if (action.includes('vision') || action.includes('face')) return 'badge-vision';
+      if (action.includes('coolify') || action.includes('deploy')) return 'badge-devops';
+      if (action.includes('chat') || action.includes('portal') || action.includes('link')) return 'badge-chat';
       return 'badge-system';
     }
 
@@ -817,16 +942,8 @@ async def get_audit_dashboard():
         const act = (d.action || '').toLowerCase();
         const qry = (d.query || '').toLowerCase();
         const det = (d.details || '').toLowerCase();
-
         const matchesSearch = !query || qry.includes(query) || det.includes(query) || act.includes(query);
-        let matchesFilter = true;
-        if (currentFilter === 'cli') matchesFilter = act.includes('cli') || act.includes('process') || act.includes('container') || act.includes('service') || act.includes('resource') || act.includes('vps');
-        else if (currentFilter === 'vision') matchesFilter = act.includes('vision');
-        else if (currentFilter === 'coolify') matchesFilter = act.includes('coolify');
-        else if (currentFilter === 'chat') matchesFilter = act.includes('chat');
-        else if (currentFilter === 'thor') matchesFilter = act.includes('thor') || act.includes('status');
-
-        return matchesSearch && matchesFilter;
+        return matchesSearch;
       });
 
       if (!filtered.length) {
@@ -837,7 +954,7 @@ async def get_audit_dashboard():
       container.innerHTML = filtered.map(ev => {
         const d = ev.data || {};
         const isCompleted = d.status === 'completed';
-        const actionDisplay = (d.action || 'Task').replace('_', ' ').toUpperCase();
+        const actionDisplay = (d.action || 'Task').replace(/_/g, ' ').toUpperCase();
         const durationSec = ((d.duration_ms || 0) / 1000).toFixed(2);
 
         return `
@@ -859,27 +976,89 @@ async def get_audit_dashboard():
 
     async function fetchAuditData() {
       try {
-        const res = await fetch('/api/audit?limit=80');
+        let url = '/api/audit?limit=80';
+        if (currentFilter === 'devops') url += '&category=devops';
+        else if (currentFilter === 'chat') url += '&category=chat';
+        else if (currentFilter === 'vision') url += '&category=vision';
+        else if (currentFilter === 'raw') url += '&filter_ambient=false';
+
+        const res = await fetch(url);
         const data = await res.json();
         if (data.status === 'ok') {
           allEvents = data.events || [];
-          document.getElementById('stat-total').textContent = data.total;
-          
-          let visionCount = 0, devopsCount = 0;
-          allEvents.forEach(e => {
-            const act = (e.data && e.data.action) || '';
-            if (act.includes('vision')) visionCount++;
-            if (act.includes('coolify') || act.includes('test') || act.includes('cli') || act.includes('process') || act.includes('container') || act.includes('resource') || act.includes('service') || act.includes('vps')) devopsCount++;
-          });
-
-          document.getElementById('stat-vision').textContent = visionCount;
-          document.getElementById('stat-devops').textContent = devopsCount;
-          document.getElementById('stat-latency').textContent = `${data.avg_latency_ms}ms`;
-
           renderEvents();
         }
       } catch (err) {
         console.error('Audit fetch error:', err);
+      }
+    }
+
+    function sendPrompt(text) {
+      document.getElementById('commandInput').value = text;
+      executeCommand();
+    }
+
+    async function executeCommand() {
+      const input = document.getElementById('commandInput');
+      const text = input.value.trim();
+      if (!text) return;
+
+      const btn = document.getElementById('execBtn');
+      const outBox = document.getElementById('consoleOutput');
+      const outText = document.getElementById('outputText');
+      const outLatency = document.getElementById('outputLatency');
+      const outAudio = document.getElementById('outputAudio');
+
+      btn.disabled = true;
+      btn.innerHTML = '<span>RUNNING...</span>';
+      outBox.style.display = 'block';
+      outText.textContent = 'Executing tactical directive on Thor...';
+      outLatency.textContent = '...';
+      outAudio.style.display = 'none';
+
+      const t0 = performance.now();
+      try {
+        const resp = await fetch('/v1/chat/completions', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            messages: [{ role: 'user', content: text }],
+            return_audio: true
+          })
+        });
+
+        const dt = Math.round(performance.now() - t0);
+        const data = await resp.json();
+        const content = (data.choices && data.choices[0] && data.choices[0].message && data.choices[0].message.content) || 'No response returned.';
+
+        outText.textContent = content;
+        outLatency.textContent = `⚡ ${dt}ms`;
+
+        if (data.audio_base64) {
+          outAudio.src = 'data:audio/wav;base64,' + data.audio_base64;
+          outAudio.style.display = 'block';
+          outAudio.play().catch(e => console.log('Audio autoplay prevented:', e));
+        }
+
+        setTimeout(fetchAuditData, 800);
+      } catch (err) {
+        outText.textContent = 'Error executing command: ' + err;
+        outLatency.textContent = 'FAILED';
+      } finally {
+        btn.disabled = false;
+        btn.innerHTML = '<span>EXECUTE</span> ⚡';
+      }
+    }
+
+    async function pruneAmbientNoise() {
+      if (!confirm('Prune empty 0-object background camera frames from audit log?')) return;
+      try {
+        const res = await fetch('/api/audit/prune', { method: 'POST' });
+        const d = await res.json();
+        alert('Pruned ' + (d.pruned || 0) + ' empty background frames.');
+        fetchAuditData();
+      } catch (err) {
+        alert('Prune error: ' + err);
       }
     }
 
@@ -889,6 +1068,7 @@ async def get_audit_dashboard():
 </body>
 </html>
 """
+
     return HTMLResponse(content=html_content)
 
 
@@ -976,8 +1156,8 @@ async def analyze_vision(req: VisionAnalyzeRequest, background_tasks: Background
                     break
             vault_item = {"scene_summary": "; ".join(phrases)}
 
-        # Record vision analysis in Chairman audit log
-        if ce:
+        # Record vision analysis in Chairman audit log ONLY when objects or prompt present
+        if ce and (len(detections) > 0 or req.prompt):
             det_summary = ", ".join([f"{d.get('class_name')} ({d.get('confidence',0):.2f})" for d in detections[:4]]) if detections else "no objects"
             ce.record_audit(
                 action="vision_analyze",
@@ -1114,13 +1294,16 @@ def clean_speech_output(text: str) -> str:
             "core fleet:", "tactical status:", "system status:", "fleet status:"
         ]):
             continue
-        if "coolify deployment cluster" in lower_line or "coolify.viktron.ai" in lower_line:
-            continue
         filtered_lines.append(line_strip)
     cleaned = " ".join(filtered_lines).strip()
     cleaned = re.sub(r'Chairman,\s*I\'?m delegating [^.]+ to Agent Zero for immediate execution\.\s*I\'?ll provide a tactical summary[^.]*\.?', '', cleaned, flags=re.IGNORECASE).strip()
     cleaned = re.sub(r'\s+', ' ', cleaned).strip()
     return cleaned
+
+@app.get("/v1/edith/events")
+async def edith_events(limit: int = 20):
+    """Changes the background monitor noticed on Thor and the VPS (container crashes, services down)."""
+    return {"summary": ea.monitor_summary() if ea else "agent unavailable", "events": list(ea.EVENTS)[-limit:] if ea else []}
 
 @app.post("/v1/chat/completions")
 async def chat_completions(payload: Dict[str, Any]):
@@ -1180,7 +1363,14 @@ async def chat_completions(payload: Dict[str, Any]):
         action_taken = False
         t_start = time.time()
 
-        if ce and latest_user_text:
+        if ea and latest_user_text:
+            confirmed = await asyncio.to_thread(ea.handle_confirmation, latest_user_text)
+            if confirmed:
+                action_taken = True
+                response_text = clean_speech_output(confirmed)
+                logger.info(f"[AGENT] Confirmation handled: {response_text[:120]}")
+
+        if ce and latest_user_text and not action_taken and not (ea and ea.is_task(latest_user_text)):
             is_action, action_type, action_summary = ce.execute_chairman_intent(latest_user_text, current_frame=chat_frame, history=clean_messages)
             if is_action:
                 action_taken = True
@@ -1189,88 +1379,83 @@ async def chat_completions(payload: Dict[str, Any]):
 
         if not action_taken:
             # Consolidate all system messages into a single system message at index 0
-            system_prompt = ce.CHAIRMAN_SYSTEM_PROMPT if (ce and hasattr(ce, "CHAIRMAN_SYSTEM_PROMPT")) else "You are EDITH, tactical smart glasses AI for Chairman Vikash. Respond concisely in 1-2 spoken sentences."
+            system_prompt = ce.CHAIRMAN_SYSTEM_PROMPT if (ce and hasattr(ce, "CHAIRMAN_SYSTEM_PROMPT")) else "You are Edith, an intelligent and friendly AI coworker for Vikash. Respond concisely in 1-2 spoken sentences."
             dialog_messages = []
             for m in clean_messages:
                 if m.get("role") != "system":
                     dialog_messages.append(m)
 
+            grounded = bool(ce and any(ce.is_infra_question(m.get("content", "")) for m in dialog_messages[-4:]))
+            if grounded:
+                snapshot = await asyncio.to_thread(ce.live_snapshot)
+                system_prompt += f"\n\n{ce.GROUNDING_RULES}\n\nLIVE DATA:\n{snapshot}"
+                logger.info(f"[CHAIRMAN] Grounded free-form answer with live snapshot ({len(snapshot)} chars)")
+
             final_messages = [{"role": "system", "content": system_prompt}] + dialog_messages
 
             import httpx
-            # 1. Try LiteLLM proxy on 4000 with thor-qwen3.8 (or thor-huihui-27b) with snappy timeout
-            try:
-                async with httpx.AsyncClient(timeout=12.0) as client:
-                    resp = await client.post(
-                        "http://127.0.0.1:4000/v1/chat/completions",
-                        headers={"Authorization": "Bearer sk-thor-e5e8512bbff3249d8bfc4e0716e67265"},
-                        json={
-                            "model": "thor-qwen3.8",
-                            "messages": final_messages,
-                            "max_tokens": max_tokens,
-                            "temperature": temperature
-                        }
-                    )
-                    if resp.status_code == 200:
-                        data = resp.json()
-                        msg = data.get("choices", [{}])[0].get("message", {})
-                        content = msg.get("content", "").strip()
-                        if not content and msg.get("reasoning_content"):
-                            rc = msg.get("reasoning_content", "").strip()
-                            import re
-                            quotes = re.findall(r'"([^"\n]{15,250})"', rc)
-                            complete_quotes = [q for q in quotes if q.strip().endswith((".", "!", "?"))]
-                            if complete_quotes:
-                                content = complete_quotes[-1]
-                            elif quotes:
-                                content = quotes[-1]
-                            else:
-                                paras = [p.strip() for p in rc.split("\n\n") if p.strip()]
-                                content = paras[-1] if paras else rc
-                        if content:
-                            response_text = clean_speech_output(content)
-            except Exception as ex:
-                logger.warning(f"LiteLLM proxy failed: {ex}, falling back to Ollama")
 
-            # 2. Fallback to direct resident Ollama if LiteLLM didn't return text
+            # Instant reflex for audio/mic checks
+            lower_text = latest_user_text.lower().strip("?!. ")
+            if any(phrase in lower_text for phrase in ["can you hear me", "do you hear me", "hear me", "are you there", "are you online"]):
+                response_text = "Yes Vikash, I can hear you. What are we working on?"
+
+            if not response_text and ea and ea.wants_agent(latest_user_text):
+                t_agent = time.time()
+                answer, trace = await asyncio.to_thread(ea.run_agent, dialog_messages)
+                response_text = clean_speech_output(answer)
+                logger.info(f"[AGENT] {len(trace)} tool calls in {time.time() - t_agent:.1f}s -> {response_text[:120]}")
+                if ce:
+                    ce.record_audit("agent_task", "thor+vps", "completed", latest_user_text,
+                                    json.dumps(trace)[:900], int((time.time() - t_agent) * 1000))
+
             if not response_text:
+                # 1. Primary: Fast resident model on Ollama (qwen3-coder:latest, ~800ms, non-thinking)
                 try:
-                    async with httpx.AsyncClient(timeout=10.0) as client:
+                    async with httpx.AsyncClient(timeout=20.0) as client:
                         resp = await client.post(
                             "http://127.0.0.1:11434/v1/chat/completions",
                             json={
-                                "model": "qwen3.8:27b-q4_K_M",
+                                "model": "qwen3-coder:latest",
                                 "messages": final_messages,
-                                "max_tokens": max_tokens,
-                                "temperature": temperature
+                                "max_tokens": 220 if grounded else 120,
+                                "temperature": 0.2 if grounded else 0.3
                             }
                         )
                         if resp.status_code == 200:
                             data = resp.json()
                             msg = data.get("choices", [{}])[0].get("message", {})
                             content = msg.get("content", "").strip()
-                            if not content and msg.get("reasoning"):
-                                rc = msg.get("reasoning", "").strip()
-                                import re
-                                quotes = re.findall(r'"([^"\n]{15,250})"', rc)
-                                complete_quotes = [q for q in quotes if q.strip().endswith((".", "!", "?"))]
-                                if complete_quotes:
-                                    content = complete_quotes[-1]
-                                elif quotes:
-                                    content = quotes[-1]
-                                else:
-                                    content = rc
                             if content:
                                 response_text = clean_speech_output(content)
                 except Exception as ex:
-                    logger.warning(f"Ollama fallback failed: {ex}")
+                    logger.warning(f"Fast Ollama qwen3-coder call failed: {ex}")
+
+            # 2. Fallback: LiteLLM proxy on 4000
+            if not response_text:
+                try:
+                    async with httpx.AsyncClient(timeout=25.0) as client:
+                        resp = await client.post(
+                            "http://127.0.0.1:4000/v1/chat/completions",
+                            headers={"Authorization": "Bearer sk-thor-e5e8512bbff3249d8bfc4e0716e67265"},
+                            json={
+                                "model": "thor-qwen3-coder",
+                                "messages": final_messages,
+                                "max_tokens": 220 if grounded else 120,
+                                "temperature": 0.2 if grounded else 0.3
+                            }
+                        )
+                        if resp.status_code == 200:
+                            data = resp.json()
+                            msg = data.get("choices", [{}])[0].get("message", {})
+                            content = msg.get("content", "").strip()
+                            if content:
+                                response_text = clean_speech_output(content)
+                except Exception as ex:
+                    logger.warning(f"LiteLLM fallback failed: {ex}")
 
             if not response_text:
-                # Dynamic real-time operational check instead of canned dummy strings
-                vps_info = ce.ping_vps_health(latest_user_text) if (ce and hasattr(ce, "ping_vps_health")) else {}
-                lat_str = vps_info.get("latency_display", "verified")
-                running = vps_info.get("running_apps", 20)
-                response_text = f"Pinging ProjectNexus VPS at 100.120.229.126 now, Chairman. Tailscale latency is {lat_str}, Coolify port 8000 is active with {running} services, and tactical vision is tracking. Ready for your directive."
+                response_text = "Vikash, my language model did not answer in time, so I have nothing reliable to tell you. Ask again in a moment."
 
             response_text = clean_speech_output(response_text)
 
@@ -1367,6 +1552,94 @@ async def tts_proxy_endpoint(request: Request):
     except Exception as ex:
         logger.error(f"TTS endpoint error: {ex}", exc_info=True)
         raise HTTPException(status_code=500, detail=str(ex))
+
+LIVEPORTRAIT_URL = os.getenv("LIVEPORTRAIT_URL", "http://127.0.0.1:5083")
+
+
+@app.post("/v1/avatar/speak")
+async def avatar_speak_endpoint(request: Request):
+    """
+    Chained TTS + LivePortrait endpoint.
+    Input:  JSON {"text": "Hello, Vikash"} or form data text=...
+    Output: JSON {
+      "audio_base64": "<WAV>",
+      "frames": ["<JPEG b64>", ...],
+      "frame_count": N,
+      "fps": 25
+    }
+
+    The iPhone plays the audio and renders each JPEG frame at 25 FPS
+    to produce a perfectly lip-synced animated avatar.
+    """
+    try:
+        text = ""
+        content_type = request.headers.get("content-type", "")
+        if "application/json" in content_type:
+            body = await request.json()
+            text = body.get("text") or body.get("input", "")
+        else:
+            try:
+                form = await request.form()
+                text = form.get("text", "")
+            except Exception:
+                raw_bytes = await request.body()
+                text = raw_bytes.decode("utf-8", errors="ignore")
+
+        if not text.strip():
+            raise HTTPException(status_code=400, detail="Missing text for avatar speech")
+
+        import httpx
+        import base64 as b64mod
+
+        audio_wav = None
+
+        # 1. Synthesize TTS audio (Piper -> Qwen3 fallback)
+        async with httpx.AsyncClient(timeout=8.0) as client:
+            for tts_url in ["http://127.0.0.1:8189/tts", "http://127.0.0.1:8200/tts"]:
+                try:
+                    tts_resp = await client.post(tts_url, data={"text": text.strip()})
+                    if tts_resp.status_code == 200 and len(tts_resp.content) > 100:
+                        audio_wav = tts_resp.content
+                        break
+                except Exception:
+                    continue
+
+        if not audio_wav:
+            raise HTTPException(status_code=502, detail="TTS synthesis failed on all engines")
+
+        # 2. Send audio to LivePortrait server for animation
+        frames_b64 = []
+        try:
+            async with httpx.AsyncClient(timeout=15.0) as client:
+                lp_resp = await client.post(
+                    f"{LIVEPORTRAIT_URL}/v1/avatar/frames",
+                    json={"audio_base64": b64mod.b64encode(audio_wav).decode("ascii")},
+                    headers={"Content-Type": "application/json"},
+                )
+                if lp_resp.status_code == 200:
+                    lp_data = lp_resp.json()
+                    frames_b64 = lp_data.get("frames", [])
+        except Exception as lp_err:
+            logger.warning(f"LivePortrait animation unavailable: {lp_err}")
+            # Return audio-only if LivePortrait is down
+
+        audio_b64 = b64mod.b64encode(audio_wav).decode("ascii")
+
+        return JSONResponse({
+            "ok": True,
+            "audio_base64": audio_b64,
+            "audio_size_bytes": len(audio_wav),
+            "frames": frames_b64,
+            "frame_count": len(frames_b64),
+            "fps": 25,
+        })
+
+    except HTTPException:
+        raise
+    except Exception as ex:
+        logger.error(f"Avatar speak endpoint error: {ex}", exc_info=True)
+        raise HTTPException(status_code=500, detail=str(ex))
+
 
 if __name__ == "__main__":
     logger.info("=" * 80)

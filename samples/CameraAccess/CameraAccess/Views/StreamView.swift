@@ -24,6 +24,7 @@ struct StreamView: View {
   @ObservedObject var webrtcVM: WebRTCSessionViewModel
   @ObservedObject private var thor = ThorVisionClient.shared
   @ObservedObject private var edith = EDITHVoiceAssistant.shared
+  @State private var isCoworkerMeetingExpanded: Bool = false
   private let settings = SettingsManager.shared
 
   var body: some View {
@@ -202,34 +203,52 @@ struct StreamView: View {
               .cornerRadius(12)
             }
 
-            if edith.isVoiceActive && edith.state == .listening {
-              HStack(spacing: 6) {
-                Circle()
-                  .fill(Color.green)
-                  .frame(width: 8, height: 8)
-                Text("EDITH Listening...")
-                  .font(.system(size: 12, weight: .semibold, design: .monospaced))
-                  .foregroundColor(.white)
-              }
-              .padding(.horizontal, 14)
-              .padding(.vertical, 6)
-              .background(Color.black.opacity(0.75))
-              .cornerRadius(16)
-            }
+            if edith.isVoiceActive {
+              Button {
+                withAnimation(.spring(response: 0.35, dampingFraction: 0.8)) {
+                  isCoworkerMeetingExpanded.toggle()
+                }
+              } label: {
+                HStack(spacing: 10) {
+                  EDITHAvatarFaceView(size: 42, showAura: false)
+                    .frame(width: 42, height: 42)
+                    .clipShape(Circle())
+                    .overlay(Circle().stroke(Color(red: 0.0, green: 0.88, blue: 1.0).opacity(0.6), lineWidth: 1.5))
 
-            if edith.state == .speaking {
-              HStack(spacing: 8) {
-                Image(systemName: "speaker.wave.3.fill")
-                  .foregroundColor(Color(red: 0.0, green: 0.88, blue: 1.0))
-                  .font(.system(size: 13))
-                Text("EDITH Speaking...")
-                  .font(.system(size: 12, weight: .semibold, design: .monospaced))
-                  .foregroundColor(.white)
+                  VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 5) {
+                      Circle()
+                        .fill(edith.state == .speaking ? Color(red: 0.0, green: 0.88, blue: 1.0) : (edith.state == .thinking ? Color.orange : Color.green))
+                        .frame(width: 7, height: 7)
+                      Text("EDITH COWORKER")
+                        .font(.system(size: 11, weight: .black, design: .monospaced))
+                        .foregroundColor(.white)
+                      Text(edith.state.rawValue.uppercased())
+                        .font(.system(size: 9, weight: .bold, design: .monospaced))
+                        .foregroundColor(Color(red: 0.0, green: 0.88, blue: 1.0))
+                    }
+                    Text(edith.coworkerStatus)
+                      .font(.system(size: 10, weight: .medium))
+                      .foregroundColor(.white.opacity(0.8))
+                      .lineLimit(1)
+                  }
+
+                  Spacer()
+
+                  Image(systemName: isCoworkerMeetingExpanded ? "chevron.down.circle.fill" : "arrow.up.left.and.arrow.down.right.circle.fill")
+                    .foregroundColor(Color(red: 0.0, green: 0.88, blue: 1.0))
+                    .font(.system(size: 16))
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(Color.black.opacity(0.85))
+                .cornerRadius(16)
+                .overlay(
+                  RoundedRectangle(cornerRadius: 16)
+                    .stroke(Color(red: 0.0, green: 0.88, blue: 1.0).opacity(0.35), lineWidth: 1)
+                )
               }
-              .padding(.horizontal, 14)
-              .padding(.vertical, 6)
-              .background(Color.black.opacity(0.75))
-              .cornerRadius(16)
+              .buttonStyle(PlainButtonStyle())
             }
           }
           .padding(.bottom, 90)
@@ -243,6 +262,53 @@ struct StreamView: View {
         ControlsView(viewModel: viewModel, geminiVM: geminiVM, webrtcVM: webrtcVM)
       }
       .padding(.all, 24)
+
+      // Expanded Coworker Meeting Modal Overlay
+      if isCoworkerMeetingExpanded {
+        Color.black.opacity(0.65)
+          .edgesIgnoringSafeArea(.all)
+          .onTapGesture {
+            withAnimation(.spring(response: 0.35, dampingFraction: 0.8)) {
+              isCoworkerMeetingExpanded = false
+            }
+          }
+
+        VStack {
+          Spacer()
+          VStack(spacing: 6) {
+            HStack {
+              HStack(spacing: 5) {
+                Circle()
+                  .fill(Color(red: 0.0, green: 0.88, blue: 1.0))
+                  .frame(width: 8, height: 8)
+                Text("EDITH 1:1 MEETING")
+                  .font(.system(size: 11, weight: .black, design: .monospaced))
+                  .foregroundColor(Color(red: 0.0, green: 0.88, blue: 1.0))
+              }
+              Spacer()
+              Button {
+                withAnimation(.spring(response: 0.35, dampingFraction: 0.8)) {
+                  isCoworkerMeetingExpanded = false
+                }
+              } label: {
+                Image(systemName: "xmark.circle.fill")
+                  .foregroundColor(.white.opacity(0.7))
+                  .font(.system(size: 18))
+              }
+            }
+            .padding(.horizontal, 14)
+            .padding(.top, 12)
+
+            EDITHCoworkerMeetingView()
+              .frame(maxHeight: 520)
+          }
+          .background(Color(red: 0.08, green: 0.1, blue: 0.14))
+          .cornerRadius(20)
+          .padding(.horizontal, 12)
+          .padding(.bottom, 24)
+          .transition(.move(edge: .bottom).combined(with: .opacity))
+        }
+      }
     }
     .onAppear {
       edith.getVisualFrame = { viewModel.currentVideoFrame }

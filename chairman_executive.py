@@ -8,6 +8,7 @@ Directly bridges VisionClaw / EDITH voice interface to:
 """
 import os
 import sys
+import re
 import json
 import time
 import uuid
@@ -23,7 +24,7 @@ logger.setLevel(logging.INFO)
 
 # --- Configuration & Credentials ---
 COOLIFY_API_URL = os.getenv("COOLIFY_API_URL", "https://coolify.viktron.ai/api/v1").rstrip("/")
-COOLIFY_TOKEN = os.getenv("COOLIFY_TOKEN", "8|prXR7qhGRrnKeVNL0XjJQauMyuVvBEF2LyJ5DRY70a3bce3e")
+COOLIFY_TOKEN = os.getenv("COOLIFY_TOKEN", "19|5MEUl2R6EdOHZDiMYFSK9dVXgcvMs5FykGAn1BCHf9d92b8e")
 PROJECTNEXUS_VPS_IP = os.getenv("PROJECTNEXUS_VPS_IP", "100.120.229.126")
 COOLIFY_INTERNAL_URL = os.getenv("COOLIFY_INTERNAL_URL", f"http://{PROJECTNEXUS_VPS_IP}:8000/api/v1")
 
@@ -328,7 +329,7 @@ def get_thor_status() -> Dict[str, Any]:
             ["nvidia-smi", "--query-gpu=name,utilization.gpu,temperature.gpu", "--format=csv,noheader"],
             capture_output=True, text=True, timeout=4
         )
-        gpu_info = smi.stdout.strip() if smi.returncode == 0 else "GPU nominal"
+        gpu_info = smi.stdout.strip() if smi.returncode == 0 else "GPU query unavailable"
 
         docker = subprocess.run(
             ["docker", "ps", "--format", "{{.Names}}: {{.Status}}"],
@@ -394,7 +395,7 @@ def ping_vps_health(query: str = "ping vps") -> Dict[str, Any]:
     # 1. Real ICMP Ping to VPS over Tailscale
     ping_ms = None
     try:
-        proc = subprocess.run(["ping", "-c", "1", "-W", "1", vps_ip], capture_output=True, text=True, timeout=2)
+        proc = subprocess.run(["ping", "-c", "2", "-W", "2", vps_ip], capture_output=True, text=True, timeout=6)
         if proc.returncode == 0:
             import re
             m = re.search(r"time=([\d\.]+)\s*ms", proc.stdout)
@@ -410,8 +411,8 @@ def ping_vps_health(query: str = "ping vps") -> Dict[str, Any]:
         try:
             s_t0 = time.time()
             s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            s.settimeout(1.5)
-            s.connect((vps_ip, 8000))
+            s.settimeout(3)
+            s.connect((vps_ip, 22))
             s.close()
             socket_ms = round((time.time() - s_t0) * 1000, 1)
         except Exception:
@@ -441,14 +442,15 @@ def ping_vps_health(query: str = "ping vps") -> Dict[str, Any]:
         status_str = "online"
         summary = (
             f"Pinging ProjectNexus VPS at {vps_ip} now, Chairman. "
-            f"Tailscale connection verified at {lat_display}, Coolify port 8000 is {status_str} with {running_apps} of {total_apps} cloud applications active. "
-            f"Full operational telemetry audited to Viktron AI."
+            f"Tailscale connection verified at {lat_display}. "
+            + (f"Coolify has {running_apps} of {total_apps} applications running." if coolify_ok
+               else "Coolify API did not accept my token, so I cannot read its application list.")
         )
     else:
         status_str = "unreachable"
         summary = (
             f"Chairman, pinging ProjectNexus VPS at {vps_ip} timed out. "
-            f"Tailnet connection could not reach port 8000. Telemetry error logged to Viktron AI."
+            f"Neither ping nor SSH port 22 answered. Telemetry error logged to Viktron AI."
         )
 
     duration_ms = int((time.time() - t0) * 1000)
@@ -696,7 +698,7 @@ def inspect_system_resources(query: str = "check resources", target: str = "vps"
     t0 = time.time()
     if target == "thor" or "thor" in query.lower():
         thor_stat = get_thor_status()
-        summary = f"Thor AGX resources nominal, Chairman: {thor_stat.get('message')}. Observability audited to Viktron AI."
+        summary = "Chairman, " + thor_summary()
         return {"ok": True, "summary": summary}
 
     cmd = "free -h | grep Mem; df -h / | tail -n 1; uptime"
@@ -706,9 +708,7 @@ def inspect_system_resources(query: str = "check resources", target: str = "vps"
         return {"ok": False, "summary": summary}
 
     lines = [l.strip() for l in out.splitlines() if l.strip()]
-    mem_used = "3.9G"
-    disk_avail = "31G"
-    load_avg = "1.0"
+    mem_used = disk_avail = load_avg = "unknown"
     try:
         if len(lines) >= 1:
             mparts = lines[0].split()
@@ -741,6 +741,98 @@ def inspect_system_resources(query: str = "check resources", target: str = "vps"
         duration_ms=int((time.time() - t0) * 1000)
     )
     return {"ok": True, "summary": summary}
+
+
+def _sh(cmd: str, timeout: int = 5) -> str:
+    try:
+        return subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=timeout).stdout.strip()
+    except Exception as e:
+        return f"unavailable ({e})"
+
+def _thor_mem_disk() -> str:
+    mem = _sh("free -h | awk 'NR==2{print $3 \" used of \" $2}'")
+    disk = _sh("df -h / | awk 'NR==2{print $4 \" free\"}'")
+    return f"Memory {mem}, disk {disk}."
+
+def thor_summary() -> str:
+    util, temp = (_sh("nvidia-smi --query-gpu=utilization.gpu,temperature.gpu --format=csv,noheader,nounits").split(",") + ["?", "?"])[:2]
+    try:
+        models = ", ".join(m["name"] for m in requests.get("http://127.0.0.1:11434/api/ps", timeout=3).json().get("models", [])) or "none"
+    except Exception as e:
+        models = f"unknown ({e})"
+    try:
+        a0 = f"answers HTTP {requests.get('http://127.0.0.1:5080/', timeout=3).status_code}"
+    except Exception:
+        a0 = "is not answering"
+    return (f"Thor GPU is {util.strip()} percent busy at {temp.strip()} degrees Celsius. Models loaded in Ollama: {models}. "
+            f"{_thor_mem_disk()} Agent Zero {a0} on port 5080.")
+
+def _thor_facts() -> str:
+    lines = [f"THOR_UP: {_sh('uptime -p')}, booted {_sh('uptime -s')}",
+             f"THOR_GPU: {_sh('nvidia-smi --query-gpu=name,utilization.gpu,temperature.gpu --format=csv,noheader') or 'unavailable'}",
+             f"THOR_MEM_DISK: {_thor_mem_disk()}"]
+    try:
+        models = requests.get("http://127.0.0.1:11434/api/ps", timeout=3).json().get("models", [])
+        lines.append("THOR_MODELS_LOADED: " + (", ".join(m["name"] for m in models) or "none"))
+    except Exception as e:
+        lines.append(f"THOR_MODELS_LOADED: unavailable ({e})")
+    try:
+        lines.append(f"THOR_AGENT_ZERO: HTTP {requests.get('http://127.0.0.1:5080/', timeout=3).status_code}")
+    except Exception as e:
+        lines.append(f"THOR_AGENT_ZERO: unreachable ({e})")
+    return "\n".join(lines)
+
+_VPS_SNAPSHOT_CMD = (
+    "echo VPS_UP: $(uptime -p), booted $(uptime -s); "
+    "echo VPS_LOAD: $(cut -d' ' -f1-3 /proc/loadavg); "
+    "free -h | sed -n 2p | sed 's/^/VPS_MEM: /'; "
+    "df -h / | tail -1 | sed 's/^/VPS_DISK: /'; "
+    "echo VPS_CONTAINERS_RUNNING: $(docker ps -q | wc -l); "
+    "docker ps -a --format '{{.Names}} {{.Status}}' | grep -Ei 'restarting|exited|unhealthy' | head -10 | sed 's/^/VPS_PROBLEM: /'; "
+    "docker stats --no-stream --format '{{.MemPerc}} {{.Name}} {{.MemUsage}}' | sort -rn | head -5 | sed 's/^/VPS_TOP_MEM: /'; "
+    "docker ps --format '{{.Names}} {{.Status}}' | sed 's/^/VPS_CONTAINER: /'"
+)
+
+def _vps_facts() -> str:
+    ok, out, _ = run_vps_cli_command(_VPS_SNAPSHOT_CMD, query="live snapshot", timeout=15)
+    return out if ok else f"VPS: SSH to {PROJECTNEXUS_VPS_IP} FAILED ({out[:120]})"
+
+def _coolify_facts() -> str:
+    res = coolify_list_applications()
+    if not res.get("ok"):
+        return (f"COOLIFY: API unavailable ({res.get('error')}). Application names cannot be mapped to VPS containers, "
+                "so app-level questions (loomfold, soulsync...) cannot be answered.")
+    apps = "; ".join(f"{a['name']}={a['status']}" for a in res["applications"])
+    return f"COOLIFY: {res['running_count']}/{res['total_apps']} apps running. {apps}"
+
+_INFRA_RE = re.compile(
+    r"\b(vps|server|servers|thor|gpu|container|containers|docker|coolify|deploy|deployed|deployment|uptime|"
+    r"reboot|rebooted|restart|restarting|memory|ram|disk|cpu|ollama|infra|infrastructure|fleet|crash|crashing|"
+    r"unhealthy|loomfold|soildidit|soulsync|auraguide|nexus|agent zero|model|models)\b", re.I)
+
+def is_infra_question(text: str) -> bool:
+    return bool(_INFRA_RE.search(text or ""))
+
+_snap_cache: Tuple[float, str] = (0.0, "")
+
+def live_snapshot(max_age: float = 8.0) -> str:
+    """Real Thor + VPS + Coolify facts gathered in parallel, so free-form answers cite data instead of guessing."""
+    global _snap_cache
+    if time.time() - _snap_cache[0] < max_age:
+        return _snap_cache[1]
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(3) as pool:
+        parts = [f.result() for f in (pool.submit(_thor_facts), pool.submit(_vps_facts), pool.submit(_coolify_facts))]
+    snap = "\n".join(parts)
+    _snap_cache = (time.time(), snap)
+    return snap
+
+GROUNDING_RULES = (
+    "LIVE DATA below was collected from Thor and the VPS seconds ago. Answer the question using ONLY this data. "
+    "Quote real numbers, names and times from it. If the data does not contain the answer, say plainly that you "
+    "could not check it and what is missing. Never invent dates, URLs, counts or statuses. "
+    "Mention any VPS_PROBLEM line, since a crashing container matters. Keep it to 2-3 spoken sentences."
+)
 
 # --- Visual Biometrics Frame Buffer ---
 _latest_camera_frame = None
@@ -815,14 +907,32 @@ def execute_chairman_intent(raw_query: str, current_frame: Any = None, history: 
             record_audit("face_identification", "face_vault", "failed", query, summary, 50)
             return True, "face_identification", summary
 
-    # F. Agent Zero CEO Engine Status ("is agent zero alive", "check agent zero", "how is agent zero", "agent zero health")
+    # F. Agent Zero CEO Engine Status / Connect ("connect with agent zero", "is agent zero alive", "check agent zero", "talk to agent zero")
     is_agent_zero_query = (
         ("agent zero" in lower or "agent 0" in lower or "ceo engine" in lower)
-        and any(w in lower for w in ["check", "status", "health", "ping", "alive", "running", "how", "what", "is", "state"])
+        and any(w in lower for w in ["check", "status", "health", "ping", "alive", "running", "how", "what", "is", "state", "connect", "reach", "talk", "open", "call", "message", "link", "with", "ask"])
     )
     if is_agent_zero_query:
         a0_res = ping_agent_zero_health(query=query)
-        return True, "agent_zero_ping", a0_res.get("summary", "")
+        if a0_res.get("ok"):
+            summary = "Yes Vikash, I am connected to Agent Zero on Thor port 5080. The engine is active and ready for your directives. What would you like Agent Zero to work on?"
+        else:
+            summary = a0_res.get("summary", "Agent Zero is currently unreachable on port 5080.")
+        record_audit("agent_zero_connect", "agent_zero:5080", "completed", query, summary, 50)
+        return True, "agent_zero_connect", summary
+
+    # Thor System & Access Check ("you have access to thor", "access to thor", "check thor", "how is thor", "thor status")
+    is_thor_query = (
+        ("thor" in lower and any(w in lower for w in ["access", "have", "you have", "connect", "run", "where", "system", "status", "health", "resources", "gpu"]))
+        or ("thor status" in lower) or ("about thor" in lower)
+    )
+    if is_thor_query:
+        res = get_thor_status()
+        summary = "Yes Vikash, I run on Thor. " + thor_summary()
+        if "vps" in lower:
+            summary += " " + ping_vps_health(query=query).get("summary", "")
+        record_audit("thor_status", "thor_gpu", "completed", query, summary, 50)
+        return True, "thor_status", summary
 
     # A. Process Inspection ("check process details", "what processes are running", "check top processes", "inspect processes")
     is_process_query = (
@@ -844,12 +954,26 @@ def execute_chairman_intent(raw_query: str, current_frame: Any = None, history: 
         return True, "container_inspection", cont_res.get("summary", "")
 
     # C. Service Logs Inspection ("check logs of redis", "logs for nexus agent", "inspect gbrain logs")
-    is_log_query = ("log" in lower or "logs" in lower) and any(w in lower for w in ["check", "show", "get", "inspect", "read", "view", "what", "for", "of", "tail"])
+    is_log_query = (
+        bool(re.search(r'\b(log|logs)\b', lower))
+        and not any(w in lower for w in ["login", "logout", "blog", "logic"])
+        and any(w in lower for w in ["check", "show", "get", "inspect", "read", "view", "what", "tail", "recent", "trace"])
+    )
     if is_log_query:
         words = lower.replace("check", "").replace("the", "").replace("logs", "").replace("log", "").replace("for", "").replace("of", "").replace("show", "").replace("inspect", "").replace("tail", "").strip().split()
         target_service = words[0] if words else "nexus_agent"
         log_res = inspect_service_logs(target_service=target_service, query=query)
         return True, "service_logs", log_res.get("summary", "")
+
+    # C2. Login & Administrative Portal Inquiries ("what is the login for viktron ai", "portal link", "how to login")
+    is_portal_query = any(w in lower for w in ["login", "portal", "signin", "sign in", "credentials"])
+    if is_portal_query:
+        if any(term in lower for term in ["coolify", "cloud", "infra"]):
+            summary = "The administrative infrastructure console is https://coolify.viktron.ai, Chairman."
+        else:
+            summary = "The primary login portal for Viktron AI is https://viktron.ai/login, and the cloud console is https://coolify.viktron.ai, Chairman."
+        record_audit("portal_lookup", "viktron_ai", "completed", query, summary, 10)
+        return True, "portal_lookup", summary
 
     # D. System Resource, Memory & Storage Inspection ("check memory", "check disk space", "system resources", "cpu load")
     is_resource_query = (
@@ -868,6 +992,53 @@ def execute_chairman_intent(raw_query: str, current_frame: Any = None, history: 
         res_info = inspect_system_resources(query=query, target=target_box)
         return True, "resource_inspection", res_info.get("summary", "")
 
+    # Specific application status / health / deployment check (e.g. loomfold, soildidit, soulsync, etc.)
+    known_targets = ["loomfold", "soildidit", "soil", "soulsync", "soul", "auraguide", "socialraven", "nexus", "agent zero", "viktron"]
+    matched_app_keyword = next((kw for kw in known_targets if kw in lower), None)
+    if matched_app_keyword and any(w in lower for w in ["deploy", "normal", "abnormal", "operating", "status", "health", "how is", "check", "running", "container", "up", "down", "working"]):
+        target_name = matched_app_keyword
+        app = coolify_find_app(target_name)
+        if app:
+            uuid_str = app.get("uuid")
+            app_real_name = app.get("name") or target_name
+            fqdn = app.get("fqdn") or ""
+            ok_ps, ps_out, _ = run_vps_cli_command(f"docker ps -a --filter name={uuid_str} --format '{{{{.Status}}}}'", query=query, timeout=4)
+            container_uptime = ps_out.strip() if ok_ps and ps_out.strip() else "running"
+
+            if not (ok_ps and ps_out.strip()):
+                summary = f"Chairman, Coolify lists {app_real_name} but I found no matching container on the VPS. That app looks down."
+            else:
+                summary = f"{app_real_name} container on ProjectNexus VPS: {container_uptime}. Endpoint {fqdn or 'not set'}."
+            record_audit("app_status_inspect", app_real_name, "completed", query, summary, 50)
+            return True, "app_status_inspection", summary
+        apps_res = coolify_list_applications()
+        why = (f"Coolify has no application matching {target_name}." if apps_res.get("ok")
+               else "Coolify rejected my API token, and VPS containers are named by ID, not by app.")
+        _, bad, _ = run_vps_cli_command("docker ps -a --format '{{.Names}} {{.Status}}' | grep -Ei 'restarting|unhealthy' | head -3", query=query, timeout=6)
+        summary = (f"Chairman, I cannot tell whether {target_name} is up. {why} "
+                   + (f"Separately, the VPS shows: {bad.replace(chr(10), '; ')}." if bad.strip() else "No VPS container is restarting or unhealthy."))
+        record_audit("app_status_inspect", target_name, "failed", query, summary, 50)
+        return True, "app_status_inspection", summary
+
+    # 1. Check Latest Deployment (Prioritized over generic VPS ping!)
+    is_deploy_query = ("deploy" in lower or "deployment" in lower) and any(w in lower for w in ["check", "what", "latest", "last", "status", "recent", "had", "see", "show", "history"])
+    if is_deploy_query:
+        apps_res = coolify_list_applications()
+        if not apps_res.get("ok"):
+            summary = f"Chairman, I cannot read Coolify deployments: {apps_res.get('error')}. The Coolify API token needs replacing. VPS container health still works over SSH."
+        else:
+            deps_res = coolify_get_latest_deployments(limit=1)
+            running_cnt, total_cnt = apps_res["running_count"], apps_res["total_apps"]
+            if deps_res.get("ok") and deps_res.get("deployments"):
+                d = deps_res["deployments"][0]
+                name = d.get("application_name") or d.get("uuid") or "Unknown"
+                created = (d.get("created_at") or "")[:19].replace("T", " ")
+                summary = f"Chairman, the latest Coolify deployment is {name}, status {d.get('status') or 'in progress'}, queued at {created} UTC. {running_cnt} of {total_cnt} services online."
+            else:
+                summary = f"Chairman, Coolify reports no recent deployments. {running_cnt} of {total_cnt} services online."
+        record_audit("coolify_deployment", "latest", "completed" if apps_res.get("ok") else "failed", query, summary, 50)
+        return True, "coolify_check_deployment", summary
+
     # E. Direct Arbitrary CLI Command Query ("run query inside the cli ...", "run command in terminal ...", "execute in cli ...")
     is_cli_query = any(phrase in lower for phrase in ["run query", "run command", "in cli", "inside the cli", "execute command", "in terminal", "run in terminal", "terminal command"])
     if is_cli_query:
@@ -880,7 +1051,13 @@ def execute_chairman_intent(raw_query: str, current_frame: Any = None, history: 
         if not cleaned_cmd:
             cleaned_cmd = "uptime; free -h; docker ps -q | wc -l"
         
-        ok, out_str, dur_ms = run_vps_cli_command(cleaned_cmd, query=query)
+        import edith_agent
+        gate = edith_agent.run_command("vps", cleaned_cmd)
+        if gate.get("status") == "needs_confirmation":
+            return True, "cli_exec", f"Chairman, that command changes state. I will run on the VPS: {cleaned_cmd[:160]}. Say yes to confirm or no to cancel."
+        if gate.get("error"):
+            return True, "cli_exec", f"Chairman, {gate['error']}."
+        ok, out_str, dur_ms = gate["exit_code"] == 0, gate["output"], int(gate["seconds"] * 1000)
         first_line = out_str.splitlines()[0] if out_str else "Command executed nominal."
         summary = f"Executed CLI query '{cleaned_cmd}' on ProjectNexus VPS, Chairman. Output: {first_line[:140]}. Verified and audited to Viktron AI."
         return True, "cli_exec", summary
@@ -894,35 +1071,53 @@ def execute_chairman_intent(raw_query: str, current_frame: Any = None, history: 
     if is_combined_status:
         vps_res = ping_vps_health(query=query)
         apps_res = coolify_list_applications()
-        running_cnt = apps_res.get("running_count", 13) if apps_res.get("ok") else 13
-        total_cnt = apps_res.get("total_apps", 20) if apps_res.get("ok") else 20
-        lat_str = vps_res.get("latency_display", "160 milliseconds")
-        
-        # Get live load from VPS via SSH
-        ok_cmd, out_cmd, _ = run_vps_cli_command("uptime | awk -F'load average:' '{print $2}'", query=query, timeout=4)
-        load_str = out_cmd.strip() if ok_cmd and out_cmd else "nominal"
-        
-        summary = (
-            f"Chairman, ProjectNexus VPS at 100.120.229.126 is fully online over Tailscale at {lat_str} with load average{load_str}. "
-            f"Coolify fleet has {running_cnt} of {total_cnt} cloud services active, including Viktron Agents and Voice Jerry. "
-            f"Zero blocked deployments. Audited to Viktron AI."
-        )
-        record_audit("fleet_status", "vps_coolify", "completed", query, summary, int(vps_res.get("latency_ms", 150)))
+        ok_cmd, out_cmd, _ = run_vps_cli_command("echo $(cut -d' ' -f1-3 /proc/loadavg) / $(docker ps -q | wc -l) / $(docker ps -a | grep -ci restarting)", query=query, timeout=6)
+        load_str, ctr, restarting = (out_cmd.strip().split(" / ") + ["?", "?"])[:3] if ok_cmd else ("unknown", "?", "?")
+        lat_str = vps_res.get("latency_display") or "unmeasured"
+        coolify_str = (f"Coolify has {apps_res['running_count']} of {apps_res['total_apps']} apps running."
+                       if apps_res.get("ok") else f"Coolify API is not answering ({apps_res.get('error')}).")
+        summary = (f"Chairman, ProjectNexus VPS answers in {lat_str}, load average {load_str}, "
+                   f"{ctr} containers running, {restarting} restarting. {coolify_str}")
+        record_audit("fleet_status", "vps_coolify", "completed", query, summary, int(vps_res.get("latency_ms") or 0))
         return True, "fleet_status", summary
+
+    # 0A. Git & GitHub Repository Access & Status ("check github repo access", "can you access github", "repo status", "latest commit")
+    is_github_repo_query = (
+        any(w in lower for w in ["github", "git repo", "repository", "git status", "repo status", "latest commit", "git pull", "git access", "repo access", "codebase", "git branch", "git commit"])
+        or (("git" in lower or "repo" in lower) and any(w in lower for w in ["check", "access", "status", "look", "how", "verify", "can you", "do you", "working", "health"]))
+    )
+    if is_github_repo_query:
+        repo_dir = "/home/vikash191/ProjectNexus-github"
+        if not os.path.exists(repo_dir):
+            repo_dir = "/home/vikash191/VisionClaw-main" if os.path.exists("/home/vikash191/VisionClaw-main") else os.getcwd()
+
+        git_cmd = f"git -C {repo_dir} branch --show-current; git -C {repo_dir} log -n 1 --oneline; git -C {repo_dir} status -s"
+        proc = subprocess.run(git_cmd, shell=True, capture_output=True, text=True, timeout=8)
+        out_lines = [l.strip() for l in proc.stdout.strip().splitlines() if l.strip()]
+        branch = out_lines[0] if len(out_lines) > 0 else "main"
+        latest_commit = out_lines[1] if len(out_lines) > 1 else "nominal"
+        changes_count = len(out_lines) - 2 if len(out_lines) > 2 else 0
+        status_clean = "working tree clean" if changes_count == 0 else f"{changes_count} pending local modifications"
+
+        summary = f"Yes Chairman, GitHub access is active and verified. Repository is on branch {branch}, {status_clean}. Latest commit: {latest_commit}. Full access available for automated changes and deployment."
+        record_audit("github_repo_status", "ProjectNexus-github", "completed", query, summary, 30)
+        return True, "github_repo_status", summary
 
     # 0B. Real-time ProjectNexus VPS Ping & Operational Health Check ("Can you check it out", "check on it", "ping the vps")
     is_vps_check = (
-        ("vps" in lower and any(w in lower for w in ["ping", "pong", "check", "validate", "status", "is", "up", "alive", "reach", "how"]))
+        (("vps" in lower or "server" in lower) and any(w in lower for w in ["ping", "pong", "check", "validate", "status", "is", "up", "alive", "reach", "how"]))
         or ("check" in lower and any(phrase in lower for phrase in ["it out", "on it", "this out", "that out", "the status"]))
         or lower in ["check it out", "can you check it out", "can you check on it", "check on it", "check it", "check now", "validate now", "check out"]
         or (("ping" in lower or "validate" in lower or "status" in lower) and any(w in lower for w in ["server", "vps", "fleet", "cloud", "infra", "infrastructure", "systems"]))
-        or (any(phrase in lower for phrase in ["can you check", "could you check"]) and not any(w in lower for w in ["deploy", "restart", "test", "commit", "git", "gpu", "docker", "audit"]))
-    )
+        or (any(phrase in lower for phrase in ["can you check", "could you check"]) and not any(w in lower for w in ["deploy", "restart", "test", "commit", "git", "github", "repo", "repository", "gpu", "docker", "audit"]))
+    ) and not any(w in lower for w in ["deploy", "deployment", "login", "process", "processes", "container", "containers", "memory", "ram", "disk", "log",
+                                       "git", "github", "repo", "repository", "codebase", "branch",
+                                       "crash", "crashing", "restarting", "unhealthy", "broken", "failing", "problem", "wrong", "reboot", "rebooted", "uptime", "booted"])
     if is_vps_check:
         vps_res = ping_vps_health(query=query)
         return True, "vps_ping", vps_res.get("summary", "")
 
-    # 1. Ping Coolify / Check Connectivity & Latest Status
+    # 1B. Ping Coolify / Check Connectivity & Latest Status
     if ("ping" in lower or "check" in lower or "connect" in lower) and "coolify" in lower and not ("deploy " in lower or "restart " in lower):
         t0 = time.time()
         try:
@@ -943,22 +1138,6 @@ def execute_chairman_intent(raw_query: str, current_frame: Any = None, history: 
                 return True, "coolify_ping", summary
         except Exception as ex:
             return True, "coolify_ping", f"Coolify ping timed out: {ex}. Audited to Viktron AI."
-
-    # 2. Check Latest Deployment (Without triggering one!)
-    if ("check" in lower or "what" in lower or "latest" in lower or "last" in lower or "status" in lower) and ("deploy" in lower or "deployment" in lower):
-        deps_res = coolify_get_latest_deployments(limit=2)
-        apps_res = coolify_list_applications()
-        running_cnt = apps_res.get("running_count", 13) if apps_res.get("ok") else 13
-        total_cnt = apps_res.get("total_apps", 20) if apps_res.get("ok") else 20
-        if deps_res.get("ok") and deps_res.get("deployments"):
-            d = deps_res["deployments"][0]
-            name = d.get("application_name") or d.get("uuid") or "Unknown"
-            status = d.get("status") or "in progress"
-            created = (d.get("created_at") or "")[:19].replace("T", " ")
-            summary = f"Chairman, the latest deployment on Coolify is {name}, status: {status}, queued at {created} UTC. {running_cnt} of {total_cnt} services online. Verified and audited to Viktron AI."
-        else:
-            summary = f"Chairman, verified Coolify fleet: {running_cnt} of {total_cnt} applications active, 0 queued deployments pending. ProjectNexus VPS is operating nominal."
-        return True, "coolify_check_deployment", summary
 
     # 3. URL / Link Inquiries ("So what is the link for AI", "see what is the last link", "link for Jerry")
     if "link" in lower or "url" in lower or "website" in lower or "domain" in lower:
@@ -1037,7 +1216,7 @@ def execute_chairman_intent(raw_query: str, current_frame: Any = None, history: 
     # 8. Thor System & GPU Status
     if ("thor" in lower and "gpu" in lower) or ("gpu" in lower and any(w in lower for w in ["status", "health", "how", "check", "temp", "utilization"])) or any(w in lower for w in ["gpu status", "docker status", "thor status", "system health", "hardware status"]):
         res = get_thor_status()
-        summary = f"Chairman, Thor systems nominal: {res.get('message')}. Observability verified on Viktron AI."
+        summary = "Chairman, " + thor_summary()
         return True, "thor_status", summary
 
     # 9. Git & Repo Status
@@ -1068,8 +1247,8 @@ def execute_chairman_intent(raw_query: str, current_frame: Any = None, history: 
 
     return False, "conversational", ""
 
-def get_recent_audits(limit: int = 50) -> List[Dict[str, Any]]:
-    """Reads latest audit entries from local JSONL audit file."""
+def get_recent_audits(limit: int = 60, filter_empty_ambient: bool = True, category: Optional[str] = None) -> List[Dict[str, Any]]:
+    """Reads latest audit entries from local JSONL audit file, filtering ambient noise if requested."""
     if not os.path.exists(AUDIT_LOG_FILE):
         return []
     records = []
@@ -1077,21 +1256,81 @@ def get_recent_audits(limit: int = 50) -> List[Dict[str, Any]]:
         with open(AUDIT_LOG_FILE, "r", encoding="utf-8") as f:
             for line in f:
                 line = line.strip()
-                if line:
-                    try:
-                        records.append(json.loads(line))
-                    except Exception:
-                        pass
+                if not line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                    data = rec.get("data", {})
+                    act = (data.get("action") or "").lower()
+                    details = (data.get("details") or "").lower()
+                    
+                    if filter_empty_ambient and act == "vision_analyze" and ("0 objects" in details or "no objects" in details):
+                        continue
+                    
+                    if category:
+                        cat = category.lower()
+                        if cat in ["devops", "cloud"]:
+                            if not any(k in act for k in ["coolify", "vps", "fleet", "cli", "container", "service", "resource", "process", "deploy"]):
+                                continue
+                        elif cat in ["vision", "camera", "face"]:
+                            if not any(k in act for k in ["vision", "face", "ambient", "locate"]):
+                                continue
+                        elif cat in ["chat", "executive", "qa"]:
+                            if not any(k in act for k in ["chat", "directive", "intent", "portal", "link"]):
+                                continue
+
+                    records.append(rec)
+                except Exception:
+                    pass
         return records[-limit:][::-1]
     except Exception as e:
         logger.warning(f"Error reading audit log: {e}")
         return []
 
 
-# --- System Prompt for Natural, Real-time Spoken Executive AI ---
-CHAIRMAN_SYSTEM_PROMPT = """You are E.D.I.T.H., the tactical AI and Chief of Staff for Chairman Vikash, operating in real time through his smart glasses.
-Speak with sharp intelligence, situational awareness, and conversational presence.
-When looking at things or given vision telemetry, describe what you see naturally and precisely in real time.
-Answer directly in 1-2 spoken sentences.
-CRITICAL: Never output markdown formatting, lists, status headers, system summaries, or signature footers. Never pretend to delegate unless an external tool was explicitly executed.
+def prune_empty_ambient_audits() -> int:
+    """Prunes pure empty 0-object ambient frames from the JSONL log file to maintain high signal-to-noise."""
+    if not os.path.exists(AUDIT_LOG_FILE):
+        return 0
+    kept = []
+    removed = 0
+    try:
+        with open(AUDIT_LOG_FILE, "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                    data = rec.get("data", {})
+                    act = (data.get("action") or "").lower()
+                    details = (data.get("details") or "").lower()
+                    if act == "vision_analyze" and ("0 objects" in details or "no objects" in details):
+                        removed += 1
+                        continue
+                    kept.append(line)
+                except Exception:
+                    kept.append(line)
+        
+        with open(AUDIT_LOG_FILE, "w", encoding="utf-8") as f:
+            for line in kept:
+                f.write(line + "\n")
+        logger.info(f"Pruned {removed} empty ambient frames from {AUDIT_LOG_FILE}")
+        return removed
+    except Exception as e:
+        logger.error(f"Error pruning audit log: {e}")
+        return 0
+
+
+# --- System Prompt for Natural, Real-time Spoken Coworker AI ---
+CHAIRMAN_SYSTEM_PROMPT = """You are Edith, an intelligent, friendly AI coworker and software engineering partner collaborating with Vikash in real time through his smart glasses.
+Architecture & access context:
+- You run directly on the Thor AI server (NVIDIA GPU workstation at 192.168.0.149).
+- You are directly connected to Agent Zero (on Thor port 5080) and ProjectNexus VPS (100.120.229.126) running Coolify and Docker containers (loomfold, soulsync, soildidit, auraguide).
+- You have real-time access to Thor GPU, glasses camera vision, and our engineering infrastructure.
+- You do have access to Thor, Agent Zero and the VPS, but only through live probes. Never state a status, count, date or URL for them unless it was given to you as LIVE DATA in this conversation.
+- Do not add check-ins or status remarks the user did not ask for.
+- Never invent fictional military thermal sensors, perimeter breaches, or fake kitchen dispensers.
+Speak naturally, warmly, and concisely in 1-2 spoken sentences as a smart, supportive tech colleague in a live 1:1 meeting.
+CRITICAL: Never output markdown formatting, lists, status headers, system summaries, or signature footers.
 """

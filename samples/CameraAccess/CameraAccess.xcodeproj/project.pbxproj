@@ -53,6 +53,9 @@
 		A1B2C3D42F50000300000006 /* QCSDK.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = A1B2C3D42F50000200000006 /* QCSDK.framework */; };
 		A1B2C3D42F50000300000007 /* EDITHVoiceAssistant.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D42F50000200000009 /* EDITHVoiceAssistant.swift */; };
 		A1B2C3D42F50000300000008 /* EDITHVoiceHUDView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D42F50000200000010 /* EDITHVoiceHUDView.swift */; };
+		A1B2C3D42F5000030000000B /* EDITHAvatarFaceView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D42F50000200000011 /* EDITHAvatarFaceView.swift */; };
+		A1B2C3D42F5000030000000C /* EDITHCoworkerMeetingView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D42F50000200000012 /* EDITHCoworkerMeetingView.swift */; };
+		A1B2C3D42F5000030000000D /* LivePortraitStreamView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D42F50000200000013 /* LivePortraitStreamView.swift */; };
 		E66D30242E7DA71900470B48 /* MockDeviceKitButton.swift in Sources */ = {isa = PBXBuildFile; fileRef = E66D30232E7DA71900470B48 /* MockDeviceKitButton.swift */; };
 		E6A188482EB918740097D0E1 /* StreamView.swift in Sources */ = {isa = PBXBuildFile; fileRef = E6A188472EB918740097D0E1 /* StreamView.swift */; };
 		E6DA451D2E79A63100E3F688 /* MockDeviceCardView.swift in Sources */ = {isa = PBXBuildFile; fileRef = E6DA45182E79A63100E3F688 /* MockDeviceCardView.swift */; };
@@ -134,6 +137,9 @@
 		A1B2C3D42F50000200000008 /* QCCentralManager.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = QCCentralManager.h; sourceTree = "<group>"; };
 		A1B2C3D42F50000200000009 /* EDITHVoiceAssistant.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EDITHVoiceAssistant.swift; sourceTree = "<group>"; };
 		A1B2C3D42F50000200000010 /* EDITHVoiceHUDView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EDITHVoiceHUDView.swift; sourceTree = "<group>"; };
+		A1B2C3D42F50000200000011 /* EDITHAvatarFaceView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EDITHAvatarFaceView.swift; sourceTree = "<group>"; };
+		A1B2C3D42F50000200000012 /* EDITHCoworkerMeetingView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EDITHCoworkerMeetingView.swift; sourceTree = "<group>"; };
+		A1B2C3D42F50000200000013 /* LivePortraitStreamView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LivePortraitStreamView.swift; sourceTree = "<group>"; };
 		E66D30232E7DA71900470B48 /* MockDeviceKitButton.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MockDeviceKitButton.swift; sourceTree = "<group>"; };
 		E699CC952E8150670052C240 /* CameraAccessTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = CameraAccessTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		E6A188472EB918740097D0E1 /* StreamView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StreamView.swift; sourceTree = "<group>"; };
@@ -218,6 +224,9 @@
 				E6A188472EB918740097D0E1 /* StreamView.swift */,
 				E6FD3BCD2EB4D53A00E7FE5D /* NonStreamView.swift */,
 				A1B2C3D42F50000200000010 /* EDITHVoiceHUDView.swift */,
+				A1B2C3D42F50000200000011 /* EDITHAvatarFaceView.swift */,
+				A1B2C3D42F50000200000012 /* EDITHCoworkerMeetingView.swift */,
+				A1B2C3D42F50000200000013 /* LivePortraitStreamView.swift */,
 			);
 			path = Views;
 			sourceTree = "<group>";
@@ -485,6 +494,9 @@
 				A1B2C3D42F50000300000005 /* QCCentralManager.m in Sources */,
 				A1B2C3D42F50000300000007 /* EDITHVoiceAssistant.swift in Sources */,
 				A1B2C3D42F50000300000008 /* EDITHVoiceHUDView.swift in Sources */,
+				A1B2C3D42F5000030000000B /* EDITHAvatarFaceView.swift in Sources */,
+				A1B2C3D42F5000030000000C /* EDITHCoworkerMeetingView.swift in Sources */,
+				A1B2C3D42F5000030000000D /* LivePortraitStreamView.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

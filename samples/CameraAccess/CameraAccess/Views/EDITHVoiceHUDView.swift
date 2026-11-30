@@ -1,10 +1,11 @@
 //
 // EDITHVoiceHUDView.swift
-// VisionClaw - E.D.I.T.H. Arc Reactor Voice Interface
+// VisionClaw - E.D.I.T.H. Coworker Avatar & Arc Reactor Voice Interface
 //
-// Always-Awake Conversational UI:
-// Real-time audio reactive Arc Reactor, live speech transcription,
-// instant verbal replies, and one-tap Pause/Resume control.
+// Dual-mode conversational UI:
+// 1. COWORKER MEETING TILE: Live animated avatar face, real-time presence,
+//    speech-to-speech lip-sync, and autonomous task execution board.
+// 2. ARC REACTOR HUD: Futuristic biometric audio-reactive core.
 //
 
 import SwiftUI
@@ -12,6 +13,13 @@ import SwiftUI
 public struct EDITHVoiceHUDView: View {
   @ObservedObject var edith = EDITHVoiceAssistant.shared
   @State private var isSpinning: Bool = false
+
+  public enum HUDMode: String, CaseIterable {
+    case coworker = "COWORKER MEETING"
+    case arcReactor = "ARC REACTOR"
+  }
+
+  @State private var activeMode: HUDMode = .coworker
 
   public init() {}
 
@@ -24,15 +32,64 @@ public struct EDITHVoiceHUDView: View {
     case .idle:
       return Color(red: 0.0, green: 0.88, blue: 1.0) // EDITH Cyan
     case .listening:
-      return Color.green
+      return Color(red: 0.2, green: 0.95, blue: 0.5) // Attentive Green
     case .thinking:
-      return Color.orange
+      return Color(red: 1.0, green: 0.72, blue: 0.1) // Amber Gold
     case .speaking:
-      return Color(red: 0.2, green: 0.6, blue: 1.0) // Electric Blue
+      return Color(red: 0.0, green: 0.75, blue: 1.0) // Electric Blue
     }
   }
 
   public var body: some View {
+    VStack(spacing: 8) {
+      // Mode Switcher Header
+      HStack {
+        ForEach(HUDMode.allCases, id: \.self) { mode in
+          Button {
+            withAnimation(.spring(response: 0.35, dampingFraction: 0.8)) {
+              activeMode = mode
+            }
+          } label: {
+            HStack(spacing: 4) {
+              Image(systemName: mode == .coworker ? "person.crop.rectangle.fill" : "circle.hexagongrid.fill")
+                .font(.system(size: 9))
+              Text(mode.rawValue)
+                .font(.system(size: 9, weight: .bold, design: .monospaced))
+            }
+            .foregroundColor(activeMode == mode ? .black : .white.opacity(0.65))
+            .padding(.horizontal, 9)
+            .padding(.vertical, 4)
+            .background(activeMode == mode ? stateColor : Color.white.opacity(0.08))
+            .cornerRadius(8)
+          }
+        }
+
+        Spacer()
+
+        if activeMode == .coworker {
+          HStack(spacing: 4) {
+            Circle()
+              .fill(stateColor)
+              .frame(width: 6, height: 6)
+            Text(edith.state.rawValue.uppercased())
+              .font(.system(size: 9, weight: .bold, design: .monospaced))
+              .foregroundColor(stateColor)
+          }
+        }
+      }
+      .padding(.horizontal, 6)
+
+      // Active Experience
+      if activeMode == .coworker {
+        EDITHCoworkerMeetingView()
+      } else {
+        arcReactorHUDView
+      }
+    }
+  }
+
+  // MARK: - Arc Reactor HUD View
+  private var arcReactorHUDView: some View {
     VStack(spacing: 12) {
       // Header: Arc Reactor Orb & Status
       HStack(spacing: 14) {

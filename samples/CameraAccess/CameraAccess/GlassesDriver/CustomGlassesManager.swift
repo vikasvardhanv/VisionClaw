@@ -34,6 +34,8 @@ public class CustomGlassesManager: NSObject, ObservableObject {
   @Published public var latestCapturedImage: UIImage?
   @Published public var latestThorSummary: String = ""
   @Published public var statusMessage: String = "Ready to connect custom smart glasses"
+  @Published public var isRecordingVideo: Bool = false
+  public var isUserInitiatedCapture: Bool = false
   @Published public var autoContinuousCaptureEnabled: Bool = false {
     didSet {
       if autoContinuousCaptureEnabled {
@@ -54,11 +56,13 @@ public class CustomGlassesManager: NSObject, ObservableObject {
   private var continuousCaptureTimer: Timer?
   private var isRegisteringWithSDK: Bool = false
 
-  // Strictly QiChen / HeyCyan smart glasses GATT Service UUIDs
+  // QiChen / HeyCyan smart glasses GATT Service UUIDs + standard BLE services
   private let targetServiceUUIDs = [
     CBUUID(string: "7905FFF0-B5CE-4E99-A40F-4B1E122D00D0"), // QiChen / HeyCyan main GATT
     CBUUID(string: "FEE7"),                                   // Tencent / QiChen sports
-    CBUUID(string: "FEE1")                                    // QiChen standard
+    CBUUID(string: "FEE1"),                                   // QiChen standard
+    CBUUID(string: "180A"),                                   // Device Information Service
+    CBUUID(string: "180F")                                    // Battery Service
   ]
 
   // Apple & standard non-glasses peripheral names to filter out
@@ -385,6 +389,58 @@ public class CustomGlassesManager: NSObject, ObservableObject {
     continuousCaptureTimer = nil
   }
 
+  // MARK: - Video Recording Controls
+
+  public func startVideoRecording(completion: ((Bool) -> Void)? = nil) {
+    guard state == .connected else {
+      statusMessage = "Glasses not connected"
+      completion?(false)
+      return
+    }
+
+    statusMessage = "Starting video recording on glasses..."
+    // Mode 2 = QCOperatorDeviceModeVideo
+    GlassesSDKWrapper.shared().setDeviceMode(2) { [weak self] success, code in
+      Task { @MainActor [weak self] in
+        guard let self = self else { return }
+        if success {
+          self.isRecordingVideo = true
+          self.statusMessage = "Glasses recording video"
+          NSLog("[CustomGlasses] Video recording started successfully")
+        } else {
+          self.statusMessage = "Glasses busy recording (code: \(code))"
+          NSLog("[CustomGlasses] Video recording start failed with code: %ld", code)
+        }
+        completion?(success)
+      }
+    }
+  }
+
+  public func stopVideoRecording(completion: ((Bool) -> Void)? = nil) {
+    guard state == .connected else {
+      isRecordingVideo = false
+      completion?(false)
+      return
+    }
+
+    statusMessage = "Stopping video recording..."
+    // Mode 3 = QCOperatorDeviceModeVideoStop
+    GlassesSDKWrapper.shared().setDeviceMode(3) { [weak self] success, code in
+      Task { @MainActor [weak self] in
+        guard let self = self else { return }
+        self.isRecordingVideo = false
+        if success {
+          self.statusMessage = "Video recording stopped and saved to glasses"
+          NSLog("[CustomGlasses] Video recording stopped successfully")
+        } else {
+          self.statusMessage = "Failed to stop video (code: \(code))"
+          NSLog("[CustomGlasses] Video recording stop returned code: %ld", code)
+        }
+        completion?(success)
+      }
+    }
+  }
+
   // MARK: - Notification Handlers
 
   @objc private func handleAIImageNotification(_ notif: Notification) {
@@ -400,6 +456,15 @@ public class CustomGlassesManager: NSObject, ObservableObject {
       NSLog("[CustomGlasses] Received AI photo from glasses (%ld bytes, %dx%d)",
             data.count, Int(image.size.width), Int(image.size.height))
       self.latestCapturedImage = image
+
+      // Only save to Camera Roll when explicitly requested by user (e.g. 'take a photo' command or shutter button)
+      if self.isUserInitiatedCapture {
+        self.isUserInitiatedCapture = false
+        UIImageWriteToSavedPhotosAlbum(image, nil, nil, nil)
+        NSLog("[CustomGlasses] Saved explicit user photo to iOS Camera Roll")
+      }
+      NotificationCenter.default.post(name: NSNotification.Name("GlassesDidCapturePhoto"), object: image)
+
       self.statusMessage = "Analyzing photo (\(Int(image.size.width))x\(Int(image.size.height))) with Thor..."
 
       // Forward directly into Thor Vision
@@ -434,8 +499,7 @@ public class CustomGlassesManager: NSObject, ObservableObject {
 
 // MARK: - CBCentralManagerDelegate
 
-@MainActor
-extension CustomGlassesManager: CBCentralManagerDelegate {
+extension CustomGlassesManager: @preconcurrency CBCentralManagerDelegate {
   public func centralManagerDidUpdateState(_ central: CBCentralManager) {
     switch central.state {
     case .poweredOn:
@@ -513,8 +577,7 @@ extension CustomGlassesManager: CBCentralManagerDelegate {
 
 // MARK: - CBPeripheralDelegate
 
-@MainActor
-extension CustomGlassesManager: CBPeripheralDelegate {
+extension CustomGlassesManager: @preconcurrency CBPeripheralDelegate {
   public func peripheral(_ peripheral: CBPeripheral, didDiscoverServices error: Error?) {
     // Services handled by QCSDK
   }
