@@ -554,6 +554,31 @@ public class EDITHVoiceAssistant: NSObject, ObservableObject {
     return agentKeywords.contains { lower.contains($0) }
   }
 
+  /// Sends a work request to the gateway's chairman agent, which holds the ops
+  /// MCP tools (GitHub, Coolify, ask_ceo). Returns nil when the gateway is not
+  /// set up or the call fails, so the caller can fall back to Thor chat.
+  private func askChairmanAgent(messages: [[String: String]]) async -> String? {
+    let settings = SettingsManager.shared
+    let base = settings.cloudGatewayURL.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !base.isEmpty, !settings.cloudGatewayToken.isEmpty,
+          let url = URL(string: base + "/v1/chat/completions") else { return nil }
+    var request = URLRequest(url: url, timeoutInterval: 180)
+    request.httpMethod = "POST"
+    request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+    request.setValue("Bearer \(settings.cloudGatewayToken)", forHTTPHeaderField: "Authorization")
+    if settings.chairmanMode { request.setValue("1", forHTTPHeaderField: "X-Chairman") }
+    request.httpBody = try? JSONSerialization.data(withJSONObject: ["model": "edith", "messages": messages])
+    guard let (data, response) = try? await URLSession.shared.data(for: request),
+          (response as? HTTPURLResponse)?.statusCode == 200,
+          let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+          let message = (json["choices"] as? [[String: Any]])?.first?["message"] as? [String: Any],
+          let content = message["content"] as? String, !content.isEmpty else {
+      NSLog("[EDITH] Chairman agent unavailable; falling back to Thor chat")
+      return nil
+    }
+    return content
+  }
+
   // MARK: - Multimodal AI & Spoken Response
 
   public func askEDITHDirectly(question: String) async {
@@ -764,12 +789,16 @@ public class EDITHVoiceAssistant: NSObject, ObservableObject {
           image: frameImage
         )
       } else if needsAgent {
-        // --- Chairman Executive path: Coolify, DevOps, Thor GPU & Viktron AI audit ---
-        NSLog("[EDITH] Routing Chairman directive to Thor Executive Gateway")
-        (answer, directAudio) = try await ThorVisionClient.shared.askThorConversationWithAudio(
-          messages: conversationHistory,
-          image: frameImage
-        )
+        // --- Chairman path: gateway chairman agent -> ops MCP -> CEO -> Agent Zero ---
+        NSLog("[EDITH] Routing work request to the gateway chairman agent")
+        if let reply = await askChairmanAgent(messages: conversationHistory) {
+          answer = reply
+        } else {
+          (answer, directAudio) = try await ThorVisionClient.shared.askThorConversationWithAudio(
+            messages: conversationHistory,
+            image: frameImage
+          )
+        }
       } else {
         // --- Thor LLM path: fast Q&A with vision context via Qwen/LLM ---
         (answer, directAudio) = try await ThorVisionClient.shared.askThorConversationWithAudio(

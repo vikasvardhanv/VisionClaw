@@ -1,14 +1,13 @@
 //
 // EDITHHomeView.swift
 //
-// Launch screen for EDITH: the iPhone camera with Thor's live object
-// detection drawn on it, EDITH's face, and her voice loop (Apple speech in,
-// Thor voice out). The LiveKit call screen sits one tap away; only one of the
-// two holds the microphone at a time, because this view is unmounted while
-// the call screen is up.
-//
-// ponytail: iPhone camera only. Glasses frames are not fed to Thor here yet;
-// to add them, push the DAT decoded frames into `feed.frame` the same way.
+// Launch screen for EDITH: her face and voice loop (Apple speech in, Thor
+// voice out). "iPhone Camera" turns on the iPhone camera with Thor's live
+// object detection drawn on it. "Pair Glasses" opens the QC glasses scan
+// sheet; once paired, EDITHVoiceAssistant takes photos through the glasses
+// when asked what it sees. The LiveKit call screen sits one tap away; only
+// one of the two holds the microphone at a time, because this view is
+// unmounted while the call screen is up.
 //
 
 import SwiftUI
@@ -39,35 +38,87 @@ struct EDITHHomeView: View {
   @StateObject private var feed = EDITHCameraFeed()
   @ObservedObject private var thor = ThorVisionClient.shared
   @ObservedObject private var edith = EDITHVoiceAssistant.shared
+  @ObservedObject private var glasses = CustomGlassesManager.shared
   @State private var isMeetingExpanded = false
   @State private var showSettings = false
+  @State private var showGlassesScan = false
+  @State private var cameraOn = false
 
   private let cyan = Color(red: 0.0, green: 0.88, blue: 1.0)
 
   var body: some View {
     ZStack {
       Color.black.edgesIgnoringSafeArea(.all)
-      cameraLayer
+      if cameraOn { cameraLayer } else { faceLayer }
       VStack(spacing: 0) {
         topBar
-        visionHUD
+        if cameraOn { visionHUD }
         Spacer()
+        sourceButtons
         voiceDock
       }
       if isMeetingExpanded { meetingPanel }
     }
     .sheet(isPresented: $showSettings) { SettingsView() }
+    .sheet(isPresented: $showGlassesScan) { GlassesScanSheetView() }
     .task {
       edith.getVisualFrame = { [weak feed] in feed?.frame }
-      thor.isLiveDetectionActive = true
-      await feed.start()
+      glasses.syncExistingConnection()
       await edith.startEDITH()
+    }
+    .onChange(of: cameraOn) { _, on in
+      thor.isLiveDetectionActive = on
+      if on { Task { await feed.start() } } else { feed.stop() }
     }
     .onDisappear {
       edith.stopEDITH()
       thor.isLiveDetectionActive = false
       feed.stop()
     }
+  }
+
+  // MARK: - Face (default view)
+
+  private var faceLayer: some View {
+    VStack(spacing: 14) {
+      Spacer()
+      EDITHAvatarFaceView(size: 220, showAura: true)
+        .frame(width: 220, height: 220)
+      Text(edith.coworkerStatus)
+        .font(.system(size: 13, weight: .medium))
+        .foregroundColor(.white.opacity(0.75))
+      Spacer()
+      Spacer()
+    }
+    .frame(maxWidth: .infinity)
+  }
+
+  // MARK: - Camera and glasses
+
+  private var sourceButtons: some View {
+    HStack(spacing: 10) {
+      Button { cameraOn.toggle() } label: {
+        Label(cameraOn ? "Close Camera" : "iPhone Camera",
+              systemImage: cameraOn ? "xmark" : "iphone.rear.camera")
+          .frame(maxWidth: .infinity)
+      }
+      .accessibilityHint("Turns the iPhone camera and Thor object detection on or off.")
+      Button { showGlassesScan = true } label: {
+        Label(glasses.state == .connected ? glasses.connectedDeviceName : "Pair Glasses",
+              systemImage: "eyeglasses")
+          .lineLimit(1)
+          .frame(maxWidth: .infinity)
+      }
+    }
+    .font(.system(size: 14, weight: .semibold))
+    .foregroundColor(.white)
+    .buttonStyle(.plain)
+    .padding(.vertical, 12)
+    .padding(.horizontal, 12)
+    .background(Color.black.opacity(0.75))
+    .cornerRadius(14)
+    .padding(.horizontal, 16)
+    .padding(.bottom, 10)
   }
 
   // MARK: - Camera with Thor boxes
