@@ -7,7 +7,7 @@
 <plist version="1.0">
 <dict>
   <key>method</key><string>app-store-connect</string>
-  <key>teamID</key><string>WY253UX7FC</string>
+  <key>teamID</key><string>8UNGW75363</string>
   <key>signingStyle</key><string>automatic</string>
   <key>uploadSymbols</key><true/>
   <key>destination</key><string>upload</string>
