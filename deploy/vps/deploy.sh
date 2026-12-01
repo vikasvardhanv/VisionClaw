@@ -49,7 +49,7 @@ git -C "$VC" fetch -q origin
 git -C "$VC" cat-file -e origin/main:deploy/vps/docker-compose.yml 2>/dev/null ||
   { echo "deploy/vps is not on origin/main yet; push first" >&2; exit 1; }
 echo "VisionClaw at $(git -C "$VC" log --oneline -1 origin/main)"
-git -C "$VC" archive origin/main gateway agent deploy/vps ops/ops_server.py |
+git -C "$VC" archive origin/main gateway agent deploy/vps ops/ops_server.py ops/projects.json ops/Dockerfile |
   vps "mkdir -p $D/data && chmod 700 $D && cd $D && rm -rf gateway agent deploy ops && tar -x && echo shipped to $D"
 
 step "3/6 env files (secrets only; settings live in docker-compose.yml)"
@@ -78,7 +78,7 @@ step "4/6 build + start livekit, gateway, agent"
 vps "cd $V && docker compose up -d --build > /tmp/visionclaw-up.log 2>&1 || { tail -30 /tmp/visionclaw-up.log; exit 1; }; tail -5 /tmp/visionclaw-up.log"
 
 step "5/6 ops server + CEO"
-vps "cp $D/ops/ops_server.py /opt/ops/ops_server.py && echo 'ops_server.py updated'"
+vps "cp $D/ops/ops_server.py $D/ops/projects.json $D/ops/Dockerfile /opt/ops/ && echo 'ops server files updated'"
 envcrypt run "$SOPS" -- sh -c \
   'printf "CEO_INBOX_URL=http://100.120.229.126:8791/chairman\nCEO_INBOX_TOKEN=%s\n" "$CEO_INBOX_TOKEN"' |
   vps 'umask 077; cd /opt/ops && cp -p ops.secrets ops.secrets.bak.$(date +%s) && { grep -v "^CEO_INBOX_" ops.secrets; cat; } > s.new &&
