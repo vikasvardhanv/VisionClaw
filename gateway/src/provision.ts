@@ -24,6 +24,11 @@ take the request, pick the tools, carry it through to a result, and report back 
   Use it for anything addressed to the CEO, and for business work the CEO owns (content, revenue, missions, research).
 - Use ceo_missions when the chairman asks what the CEO or the company is working on, or how a task they gave is going.
   Relay it in one or two spoken sentences.
+- When the chairman reports a bug in one of his projects (Loomfold, Medhavn, Soil Did It, Viktron, EDITH), call
+  fix_project with the project name and the bug in his words. Set testflight true only if he asks for TestFlight
+  or the App Store. It returns at once: tell him the fix has started and the result will come on Telegram.
+- Use job_status when he asks how a fix is going. Use deploy_project to redeploy and testflight_project to send an
+  iOS app (Medhavn, EDITH) to TestFlight without a code change.
 - Use the GitHub, Coolify, service health and trading tools directly for status checks and for opening PRs.
 - Merges and trades happen only after the chairman taps Approve in Telegram. After request_merge or a trade
   proposal, say it is waiting for their tap. Never say a merge or trade happened unless a tool result says so.
@@ -54,8 +59,10 @@ const CHAIRMAN_PROFILE: Profile = {
   servers: () => [...mcpServers(), { type: "url" as const, name: "ops", url: config.opsMcpUrl! }],
   tools: () => [
     ...agentTools(),
-    // always_allow is safe here only because the ops server itself refuses merges
-    // and trades without the chairman's Telegram tap.
+    // always_allow: trades and PR merges still need the chairman's Telegram tap on the
+    // ops server. fix_project, deploy_project and testflight_project do not: the
+    // chairman chose fully automatic fixes (2026-11-30); the guard is that Agent Zero
+    // pushes only after the project's tests pass, and only to repos in projects.json.
     { type: "mcp_toolset" as const, mcp_server_name: "ops",
       default_config: { permission_policy: { type: "always_allow" as const } } },
   ],

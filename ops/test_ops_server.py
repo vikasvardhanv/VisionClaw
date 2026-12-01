@@ -20,6 +20,27 @@ def test_mcp_plain_json_rpc():
         names = [t["name"] for t in rpc(c, "tools/list").json()["result"]["tools"]]
         assert "merge_pr" in names
         assert {"trading_status", "trading_digest", "trading_propose", "ask_ceo", "ceo_missions"} <= set(names)
+        assert {"fix_project", "job_status", "deploy_project", "testflight_project"} <= set(names)
+
+
+def test_fix_job_end_to_end(monkeypatch, tmp_path):
+    """Spoken name -> Agent Zero prompt -> deploy on FIXED -> Telegram + job_status; FAILED skips deploy."""
+    monkeypatch.setenv("OPS_STATE", str(tmp_path / "state.json"))
+    assert ops_server._project("Loom Fold")[0] == "loomfold"
+    sent, deployed, prompts = [], [], []
+    monkeypatch.setattr(ops_server.trader_job, "tg_send", lambda text, *a: sent.append(text))
+    monkeypatch.setattr(ops_server, "_coolify_deploy", lambda p: deployed.append(p["coolify"]) or "Deploying.")
+    reply = "looked around\nRESULT: FIXED abc123 The login button had no handler; wired it."
+    monkeypatch.setattr(ops_server, "_agent_zero", lambda prompt: prompts.append(prompt) or reply)
+    key, p = ops_server._project("loomfold")
+    ops_server._run_fix("j1", key, p, "login button does nothing", False)
+    assert "vikasvardhanv/loomfold" in prompts[0] and "§§secret(EDITH_GITHUB_TOKEN)" in prompts[0]
+    assert deployed == ["edbej7ufij4xpck8suujntdk"]
+    assert sent == ["loomfold: fixed and pushed. abc123 The login button had no handler; wired it. Deploying."]
+    assert "j1: done." in ops_server.job_status("j1")
+    reply = "RESULT: FAILED tests do not run"
+    ops_server._run_fix("j2", key, p, "x", False)
+    assert deployed == ["edbej7ufij4xpck8suujntdk"] and "not fixed" in sent[-1]
 
 
 def test_ask_ceo(monkeypatch):

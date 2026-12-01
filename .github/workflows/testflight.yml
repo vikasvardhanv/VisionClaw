@@ -1,0 +1,13 @@
+name: TestFlight
+# Started by the ops server's testflight_project / fix_project tools, or by hand.
+# Runs only on the chairman's Mac (self-hosted runner), which holds the signing
+# certificate and the Xcode account that uploads to App Store Connect.
+on: workflow_dispatch
+
+jobs:
+  upload:
+    runs-on: [self-hosted, macOS]
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - run: samples/CameraAccess/deploy/testflight.sh

@@ -13,7 +13,7 @@ Env: GITHUB_TOKEN, OPS_AGENT_TOKEN, CHAIRMAN_TOKEN, OPS_ALLOWED_REPOS
 (comma list of owner/name), OPS_HOSTS ("vps=root@1.2.3.4,thor=vikash191@100.x"),
 OPS_STATE (approvals file, default ./approvals.json), PORT (default 8790).
 """
-import os, re, time
+import json, os, re, threading, time
 
 import anyio
 import httpx
@@ -198,6 +198,137 @@ async def ceo_missions(limit: int = 5) -> str:
     return "\n".join(
         f"{m.get('status')} | {m.get('type')} | {m.get('description')} ({m.get('id')}, {m.get('updated')})" for m in ms
     )
+
+
+# ---- Projects: voice request -> repo fix -> deploy -> TestFlight, no taps ----
+# projects.json is both the name map and the allowlist: a project not listed there
+# cannot be touched. Agent Zero (Thor) does the code work; its GitHub token lives
+# in Agent Zero's secrets store and reaches git only through §§secret(), never
+# through this prompt or its logs.
+
+with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "projects.json")) as _f:
+    PROJECTS = json.load(_f)
+
+FIX_PROMPT = """You are EDITH's engineer. The chairman reported a bug in {key} ({url}).
+Bug report, in the chairman's words: {bug}
+
+Do these steps in order, in the folder /a0/usr/projects/{key}:
+1. If the folder has no git repo, run: git clone https://x-access-token:§§secret(EDITH_GITHUB_TOKEN)@github.com/{repo}.git /a0/usr/projects/{key}
+   Otherwise run: git fetch origin && git checkout {branch} && git reset --hard origin/{branch}
+2. Find the cause of the bug. Make the smallest change that fixes it. Do not refactor anything else.
+3. Find how the project runs its tests (package.json scripts, pytest, go test, swift test, flutter test) and run them. If tests fail because of your change, fix it. If you cannot make them pass, stop and report FAILED.
+4. Commit with: git -c user.name="{git_name}" -c user.email="{git_email}" commit -am "fix: <one-line summary>"
+5. Push with: git push origin {branch}
+6. End your reply with exactly one line, and nothing after it:
+   RESULT: FIXED <commit sha> <one sentence saying what was wrong and what you changed>
+   or
+   RESULT: FAILED <one sentence saying why>"""
+
+
+def _project(name: str) -> tuple[str, dict]:
+    n = name.strip().lower()
+    for key, p in PROJECTS.items():
+        if n == key or n in p.get("aliases", []):
+            return key, p
+    raise ValueError(f"unknown project {name!r}; known: {sorted(PROJECTS)}")
+
+
+def _job(jid: str, **fields) -> None:
+    with _state() as d:
+        d.setdefault(f"J:{jid}", {}).update(fields, updated=time.time())
+
+
+def _agent_zero(prompt: str) -> str:
+    r = httpx.post(os.environ.get("AGENT_ZERO_URL", "http://100.114.48.60:5080").rstrip("/") + "/api/api_message",
+                   json={"message": prompt, "lifetime_hours": 24}, timeout=1800,
+                   headers={"X-API-KEY": os.environ["AGENT_ZERO_API_KEY"]})
+    r.raise_for_status()
+    return str(r.json().get("response", ""))
+
+
+def _coolify_deploy(p: dict) -> str:
+    r = httpx.get(os.environ["COOLIFY_URL"].rstrip("/") + "/api/v1/deploy", params={"uuid": p["coolify"]},
+                  headers={"Authorization": f"Bearer {os.environ['COOLIFY_API_TOKEN']}"}, timeout=30)
+    r.raise_for_status()
+    return f"Deploying to {p.get('url', 'the VPS')}."
+
+
+def _testflight(p: dict) -> str:
+    """Starts testflight.yml on the self-hosted Mac runner. GitHub answers 204, no body."""
+    r = httpx.post(f"{GH}/repos/{p['repo']}/actions/workflows/testflight.yml/dispatches",
+                   json={"ref": p.get("branch", "main")}, timeout=20,
+                   headers={"Authorization": f"Bearer {os.environ['GITHUB_TOKEN']}",
+                            "Accept": "application/vnd.github+json"})
+    if r.status_code != 204:
+        return f"TestFlight build did not start (GitHub HTTP {r.status_code})."
+    return "TestFlight build started on the Mac; it shows in TestFlight about 30 minutes later."
+
+
+def _run_fix(jid: str, key: str, p: dict, bug: str, testflight: bool) -> None:
+    try:
+        out = _agent_zero(FIX_PROMPT.format(
+            key=key, url=p.get("url", ""), bug=bug, repo=p["repo"], branch=p.get("branch", "main"),
+            git_name=os.environ.get("EDITH_GIT_NAME", "EDITH"),
+            git_email=os.environ.get("EDITH_GIT_EMAIL", "edith-bot@users.noreply.github.com")))
+        m = re.search(r"RESULT:\s*(FIXED|FAILED)\s*(.*)", out)
+        if not m or m.group(1) != "FIXED":
+            msg, status = f"{key}: not fixed. {m.group(2).strip() if m else out[-300:]}", "failed"
+        else:
+            msg, status = f"{key}: fixed and pushed. {m.group(2).strip()}", "done"
+            if p.get("coolify"):
+                msg += " " + _coolify_deploy(p)
+            if testflight and p.get("ios"):
+                msg += " " + _testflight(p)
+    except Exception as e:  # the chairman must hear that the job stopped, not silence
+        msg, status = f"{key}: fix job stopped ({type(e).__name__}).", "failed"
+    _job(jid, status=status, result=msg)
+    trader_job.tg_send(msg)
+
+
+@mcp.tool()
+def fix_project(project: str, bug: str, testflight: bool = False) -> str:
+    """Fixes a bug the chairman found in one of his projects (Loomfold, Medhavn, Soil Did It,
+    Viktron, EDITH). Agent Zero on Thor clones the repo, makes the fix, runs the tests and
+    pushes to main; then the app is redeployed on the VPS, and for an iOS app a TestFlight
+    build starts when testflight is true. Returns at once with a job id. The result goes to
+    the chairman's Telegram; job_status reports it too."""
+    key, p = _project(project)
+    jid = f"{key}-{int(time.time())}"
+    _job(jid, status="running", project=key, bug=bug[:200], started=time.time())
+    threading.Thread(target=_run_fix, args=(jid, key, p, bug, testflight), daemon=True).start()
+    return f"Job {jid} started: Agent Zero is fixing {key}. The result goes to Telegram when it is done."
+
+
+@mcp.tool()
+def job_status(job: str = "") -> str:
+    """Reports how the chairman's fix jobs are going, newest first, or one job by id."""
+    with _state() as d:
+        jobs = sorted(((k[2:], v) for k, v in d.items() if k.startswith("J:")),
+                      key=lambda kv: kv[1].get("updated", 0), reverse=True)
+    if job:
+        jobs = [kv for kv in jobs if kv[0] == job]
+    if not jobs:
+        return "No fix jobs on record."
+    return "\n".join(f"{j}: {v.get('status')}. {v.get('result') or v.get('bug', '')}" for j, v in jobs[:5])
+
+
+@mcp.tool()
+def deploy_project(project: str) -> str:
+    """Redeploys one of the chairman's projects on the VPS from its main branch."""
+    key, p = _project(project)
+    if not p.get("coolify"):
+        return f"{key} has no VPS app to deploy."
+    return _coolify_deploy(p)
+
+
+@mcp.tool()
+def testflight_project(project: str) -> str:
+    """Builds one of the chairman's iOS apps (Medhavn, EDITH) on the Mac and uploads it
+    to TestFlight."""
+    key, p = _project(project)
+    if not p.get("ios"):
+        return f"{key} has no iOS app."
+    return _testflight(p)
 
 
 @mcp.custom_route("/approve", methods=["POST"])

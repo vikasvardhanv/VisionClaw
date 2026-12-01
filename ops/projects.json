@@ -1,0 +1,44 @@
+{
+  "loomfold": {
+    "aliases": ["loom fold", "loomfold"],
+    "repo": "vikasvardhanv/loomfold",
+    "branch": "main",
+    "coolify": "edbej7ufij4xpck8suujntdk",
+    "url": "https://loomfold.us"
+  },
+  "medhavn": {
+    "aliases": ["medhavn", "med haven", "meadhaven", "medhaven"],
+    "repo": "vikasvardhanv/Medhavn",
+    "branch": "main",
+    "coolify": "0bsvbvtlmmk9yjl2gvobgexq",
+    "url": "https://api-medhavn.mashtov.com",
+    "ios": true
+  },
+  "soil-did-it": {
+    "aliases": ["soil did it", "soildidit", "soil date"],
+    "repo": "vikasvardhanv/soil-did-it",
+    "branch": "main",
+    "coolify": "cqgl6487hlqpbw8jre8djzk9",
+    "url": "https://soildidit.com"
+  },
+  "viktron": {
+    "aliases": ["viktron", "victron", "viktron.ai", "viktron website"],
+    "repo": "vikasvardhanv/viktron.ai",
+    "branch": "main",
+    "coolify": "mcs4w4gosgswkggg80og0gso",
+    "url": "https://viktron.ai"
+  },
+  "viktron-backend": {
+    "aliases": ["viktron backend", "viktron api", "viktron agents"],
+    "repo": "vikasvardhanv/viktron-agentsALR",
+    "branch": "main",
+    "coolify": "kcc4wkoggoksg0gc4kcwcwgc",
+    "url": "https://api.viktron.ai"
+  },
+  "edith": {
+    "aliases": ["edith", "visionclaw", "vision claw", "edith app"],
+    "repo": "vikasvardhanv/VisionClaw",
+    "branch": "main",
+    "ios": true
+  }
+}
