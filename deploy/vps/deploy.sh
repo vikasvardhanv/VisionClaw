@@ -89,7 +89,8 @@ envcrypt run "$SOPS" -- sh -c \
 # file. Nesting envcrypt lets that file's COOLIFY_API_TOKEN override; COOLIFY_URL stays.
 envcrypt run "$SOPS" -- envcrypt run "$HOME/IdeaProjects/${COOLIFY_SOPS:-viktron-backend}/.sops.env" -- python3 - "$CEO_APP" <<'EOF'
 import json, os, sys, urllib.request
-base, tok, app = os.environ["COOLIFY_URL"].rstrip("/"), os.environ["COOLIFY_API_TOKEN"], sys.argv[1]
+base, app = os.environ["COOLIFY_URL"].rstrip("/"), sys.argv[1]
+tok = os.environ.get("COOLIFY_API_TOKEN_TWENTY") or os.environ["COOLIFY_API_TOKEN"]  # _TWENTY: the live one (2026-12)
 def call(method, path, body=None):
     req = urllib.request.Request(f"{base}/api/v1{path}", method=method,
         data=None if body is None else json.dumps(body).encode(),
