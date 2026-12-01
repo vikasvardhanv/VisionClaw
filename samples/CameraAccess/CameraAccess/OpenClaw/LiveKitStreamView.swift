@@ -12,6 +12,10 @@ struct LiveKitStreamView: View {
   /// app's own voice for glasses-state conditions (never alert dialogs).
   var glassesPlaceholder: (title: String, caption: String)? = nil
   @State private var showSettings = false
+  // Set once a dropped connection has lasted long enough to be worth telling
+  // the user about, so its recovery is announced too -- and a sub-second blip
+  // that LiveKit heals on its own stays silent.
+  @State private var reconnectAnnounced = false
   @AppStorage(CaptureSource.defaultsKey) private var captureSourceRaw = CaptureSource.iPhoneCamera.rawValue
 
   // Quick glasses/phone source switch on the call screen. Flips the shared
@@ -35,6 +39,8 @@ struct LiveKitStreamView: View {
               .foregroundStyle(captureSourceRaw == source.rawValue ? .white : .white.opacity(0.4))
               .frame(width: itemWidth, height: itemHeight)
           }
+          .accessibilityLabel(source == .glasses ? "Glasses camera" : "Phone camera")
+          .accessibilityAddTraits(captureSourceRaw == source.rawValue ? [.isSelected] : [])
           .buttonStyle(.plain)
         }
       }
@@ -127,6 +133,7 @@ struct LiveKitStreamView: View {
             .clipShape(RoundedRectangle(cornerRadius: 20))
             .overlay(RoundedRectangle(cornerRadius: 20).stroke(.white.opacity(0.9), lineWidth: 2))
             .shadow(radius: 18)
+            .accessibilityLabel("Frozen frame")
           Text("Tap anywhere to return to live")
             .font(.subheadline)
             .foregroundStyle(.white.opacity(0.85))
@@ -192,6 +199,7 @@ struct LiveKitStreamView: View {
               .padding(10)
               .background(.black.opacity(0.35), in: Circle())
           }
+          .accessibilityLabel("Settings")
           .padding(.trailing, 16)
         }
         Spacer()
@@ -240,6 +248,59 @@ struct LiveKitStreamView: View {
     .sensoryFeedback(trigger: session.frozenFrame != nil) { _, pinned in
       pinned ? .impact(weight: .medium) : .impact(weight: .light)
     }
+    // The call screen's state lives in centered text and icon-only buttons,
+    // none of which VoiceOver reads out when they change; announce the
+    // transitions a user needs to hear. Connect and freeze already buzz, but
+    // haptics are opt-in, so speech is the only signal that always lands.
+    // Assistive mode adds a short sound to the same transitions (Earcons plays
+    // nothing when it is off), for users who do not run VoiceOver at all.
+    .onChange(of: session.state) { newState in
+      switch newState {
+      case .connected:
+        A11y.announce("Session started")
+        Earcons.play(.connected)
+      case .disconnected:
+        A11y.announce("Session ended")
+        Earcons.play(.ended)
+      case .failed:
+        A11y.announce("Connection lost", assertive: true)
+        Earcons.play(.lost)
+      case .connecting:
+        break
+      }
+    }
+    .onChange(of: session.agentStatus) { status in
+      switch status {
+      case .waiting:
+        A11y.announce("Waiting for agent")
+      case .starting:
+        A11y.announce("Agent starting")
+      case .left:
+        A11y.announce("Agent left the call", assertive: true)
+        Earcons.play(.lost)
+      default:
+        break
+      }
+    }
+    .onChange(of: session.frozenFrame != nil) { isFrozen in
+      A11y.announce(isFrozen ? "Frame frozen" : "Returned to live")
+      if isFrozen { Earcons.play(.captured) }
+    }
+    .task(id: session.isReconnecting) {
+      if session.isReconnecting {
+        try? await Task.sleep(nanoseconds: 2_000_000_000)
+        guard !Task.isCancelled, session.isReconnecting else { return }
+        reconnectAnnounced = true
+        A11y.announce("Connection lost, reconnecting", assertive: true)
+        Earcons.play(.lost)
+      } else if reconnectAnnounced {
+        reconnectAnnounced = false
+        // Recovered, not ended: a failed reconnect surfaces as .failed above.
+        guard session.state == .connected else { return }
+        A11y.announce("Reconnected")
+        Earcons.play(.reconnected)
+      }
+    }
     .onAppear { UIApplication.shared.isIdleTimerDisabled = true }
     .onDisappear { UIApplication.shared.isIdleTimerDisabled = false }
   }
@@ -266,6 +327,7 @@ struct AgentCardView: View {
             .foregroundStyle(.white.opacity(0.6))
             .padding(6)
         }
+        .accessibilityLabel("Dismiss")
       }
       if card.type == "live", let urlString = card.url, let url = URL(string: urlString) {
         // Live browser view (Browser Use): the CUA's screen, mid-card, while the
@@ -293,6 +355,7 @@ struct AgentCardView: View {
               ProgressView().tint(.white)
             }
             .clipShape(RoundedRectangle(cornerRadius: 10))
+            .accessibilityHidden(true)
           }
           ForEach(Array(card.facts.enumerated()), id: \.offset) { _, fact in
             HStack(alignment: .firstTextBaseline) {
@@ -406,6 +469,8 @@ struct AgentStatusPill: View {
     .padding(.horizontal, 12)
     .padding(.vertical, 7)
     .background(.black.opacity(0.45), in: Capsule())
+    .accessibilityElement(children: .ignore)
+    .accessibilityLabel(Text(label))
   }
 }
 
@@ -437,6 +502,7 @@ struct LiveKitCallButton: View {
         }
       }
     }
+    .accessibilityLabel(session.isActive ? "End call" : "Start call")
     .disabled(session.state == .connecting)
   }
 }
@@ -458,5 +524,6 @@ struct FreezeButton: View {
           .frame(width: 54, height: 54)
       }
     }
+    .accessibilityLabel(session.frozenFrame != nil ? "Return to live" : "Freeze frame")
   }
 }

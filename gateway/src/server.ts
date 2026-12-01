@@ -456,10 +456,19 @@ app.post("/livekit-token", async (req, res) => {
   // Chairman mode is decided here, server-side: the app's switch counts only
   // for the configured chairman. The worker echoes it back as X-Chairman.
   const chairman = req.body?.chairman === true && isChairman(userId);
+  // Assistive mode (blind / low-vision users) is opt-in from Settings and
+  // switches the worker to a speech-first prompt. Only the opt-in is carried;
+  // the default profile is the absence of the key, so default tokens stay
+  // byte-identical to what they were before assistive mode existed.
+  const assistive = req.body?.profile === "assistive";
+  const metadata: Record<string, unknown> = { engine };
+  if (source) metadata.source = source;
+  if (chairman) metadata.chairman = true;
+  if (assistive) metadata.profile = "assistive";
   const at = new AccessToken(LIVEKIT_API_KEY, LIVEKIT_API_SECRET, {
     identity: userId,
     ttl: "15m",
-    metadata: JSON.stringify({ engine, ...(source && { source }), ...(chairman && { chairman }) }),
+    metadata: JSON.stringify(metadata),
   });
   // One room per call, not per user: agent dispatch fires on room creation,
   // so a redial into a still-draining room from the previous call would get
