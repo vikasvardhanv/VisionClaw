@@ -239,7 +239,7 @@ def _job(jid: str, **fields) -> None:
 
 
 def _agent_zero(prompt: str) -> str:
-    r = httpx.post(os.environ.get("AGENT_ZERO_URL", "http://100.114.48.60:5080").rstrip("/") + "/api/api_message",
+    r = httpx.post(os.environ["AGENT_ZERO_URL"].rstrip("/") + "/api/api_message",
                    json={"message": prompt, "lifetime_hours": 24}, timeout=1800,
                    headers={"X-API-KEY": os.environ["AGENT_ZERO_API_KEY"]})
     r.raise_for_status()
