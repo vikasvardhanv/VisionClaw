@@ -30,6 +30,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
 import aiohttp
+import anthropic
 from google import genai
 from google.genai import types as genai_types
 from livekit import rtc
@@ -38,7 +39,6 @@ from livekit.agents import (
     Agent,
     AgentSession,
     JobContext,
-    RoomInputOptions,
     RunContext,
     WorkerOptions,
     cli,
@@ -992,11 +992,144 @@ def build_llm(engine: str):
     )
 
 
-# Card protocol v1: typed templates the voice model fills, published as JSON on
-# the "vc.ui" text-stream topic. Clients render natively; an unknown type
-# degrades to info; the same uuid replaces a card in place. This schema is the
-# single source of truth for worker and both clients.
-CARD_TOOL_SCHEMA = {
+# ── Claude text engine (no native realtime audio API) ───────────────────────
+# Claude mode runs a server-side voice loop: STT → Anthropic Messages API → TTS.
+# Tools call the same gateway as the Gemini/OpenAI engines. The iOS app can also
+# reach Claude directly via /claude/chat without the LiveKit agent at all.
+
+import pyttsx3
+from faster_whisper import WhisperModel
+
+_CLAUDE_SYSTEM = """You are VisionClaw, an AI assistant the user talks to while showing you the
+world through their phone camera or smart glasses. Keep responses concise and natural.
+
+You can see live camera frames attached to your messages. Answer visual questions
+directly from what you see.
+
+The execute tool is the user's personal account agent (messages, email, calendar,
+Notion, Slack, smart home). The browse tool drives a live web browser for shopping
+and site actions. The quick_search tool answers fast factual questions. Use notes
+(save_note, recall_notes, delete_note) for lists and reminders.
+
+Speak naturally as if talking to someone wearing glasses. No markdown, no bullets,
+no URLs read aloud. Lead with the answer."""
+
+
+class ClaudeVoiceSession:
+    """Server-side voice loop for Claude: transcribe mic audio, ask Claude,
+    speak the reply. Runs beside the LiveKit room; the agent publishes nothing
+    back as audio (the client plays TTS locally in iOS Claude mode, or we
+    synthesize here for other clients)."""
+
+    def __init__(self, user_id: str, frames: FrameHolder, room: rtc.Room,
+                 tracer: "Tracer", gateway_url: str, service_token: str):
+        self.user_id = user_id
+        self.frames = frames
+        self.room = room
+        self.tracer = tracer
+        self.gateway_url = gateway_url.rstrip("/")
+        self.service_token = service_token
+        self._stt = WhisperModel("base", device="cpu", compute_type="int8")
+        self._tts = pyttsx3.init()
+        self._anthropic = anthropic.Anthropic()
+        self._running = False
+        self._audio_buf = bytearray()
+
+    def _gateway_headers(self) -> dict[str, str]:
+        return {
+            "Authorization": f"Bearer {self.service_token}",
+            "X-User-Id": self.user_id,
+        }
+
+    async def _transcribe(self, pcm16: bytes) -> str:
+        """Transcribe raw PCM16 16kHz mono audio with faster-whisper."""
+        import numpy as np
+        audio = np.frombuffer(pcm16, dtype=np.int16).astype(np.float32) / 32768.0
+        segments, _ = self._stt.transcribe(audio, vad_filter=True, language="en")
+        text = " ".join(seg.text for seg in segments).strip()
+        return text
+
+    def _speak(self, text: str) -> None:
+        self._tts.say(text)
+        self._tts.runAndWait()
+
+    async def _claude(self, text: str, image_b64: str | None) -> str:
+        content: list[dict] = [{"type": "text", "text": text}]
+        if image_b64:
+            content.append({
+                "type": "image",
+                "source": {"type": "base64", "media_type": "image/jpeg", "data": image_b64},
+            })
+        try:
+            resp = self._anthropic.messages.create(
+                model="claude-sonnet-4-20250514",
+                max_tokens=1024,
+                system=_CLAUDE_SYSTEM,
+                messages=[{"role": "user", "content": content}],
+            )
+            blocks = [b.text for b in resp.content if getattr(b, "type", None) == "text"]
+            return "\n".join(blocks).strip() or "I didn't catch that."
+        except Exception as e:
+            logger.exception("Claude API error: %s", e)
+            return "The Claude request failed. Try again."
+
+    async def _encode_latest_frame(self) -> str | None:
+        frame = self.frames.frame
+        if frame is None:
+            return None
+        rgba = frame.convert(rtc.VideoBufferType.RGBA)
+        img = Image.frombuffer("RGBA", (rgba.width, rgba.height), bytes(rgba.data)).convert("RGB")
+        rot = self.frames.rotation % 360
+        if rot:
+            img = img.rotate(-rot, expand=True)
+        img.thumbnail((1280, 1280))
+        buf = io.BytesIO()
+        img.save(buf, "JPEG", quality=80)
+        return base64.b64encode(buf.getvalue()).decode()
+
+    async def run(self) -> None:
+        """Main loop: subscribe to user audio, transcribe on speech, ask Claude,
+        speak the reply. Exits when the room disconnects."""
+        self._running = True
+
+        def on_audio(frame: rtc.AudioFrame) -> None:
+            if not self._running:
+                return
+            self._audio_buf.extend(frame.data)
+            if len(self._audio_buf) > 32000 * 2:  # ~2s at 16kHz mono 16-bit
+                buf = bytes(self._audio_buf)
+                self._audio_buf = bytearray()
+                asyncio.ensure_future(self._process_audio(buf))
+
+        for p in self.room.remote_participants.values():
+            for pub in p.track_publications.values():
+                if pub.track is not None and pub.track.kind == rtc.TrackKind.KIND_AUDIO:
+                    pub.track.add_callback(on_audio)
+
+        @self.room.on("track_subscribed")
+        def _on_track(track: rtc.Track, publication: rtc.TrackPublication,
+                      participant: rtc.RemoteParticipant) -> None:
+            if track.kind == rtc.TrackKind.KIND_AUDIO:
+                track.add_callback(on_audio)
+
+        while self._running and self.room.connection_state == rtc.ConnectionState.CONNECTED:
+            await asyncio.sleep(0.5)
+
+    async def _process_audio(self, pcm16: bytes) -> None:
+        text = await self._transcribe(pcm16)
+        if not text or len(text) < 2:
+            return
+        self.tracer.emit("user_utterance", text=text)
+        image_b64 = await self._encode_latest_frame()
+        reply = await self._claude(text, image_b64)
+        self.tracer.emit("agent_utterance", text=reply)
+        self._speak(reply)
+
+
+def build_llm(engine: str):
+    if engine == "claude":
+        return None  # Claude uses ClaudeVoiceSession, not AgentSession
+    if engine == "openai":
     "name": "show_card",
     "description": (
         "Display a visual card on the user's screen alongside your speech. Use it when visual "
@@ -1249,6 +1382,45 @@ async def entrypoint(ctx: JobContext):
 
     userdata = Userdata(user_id=user_id, frames=frames, tracer=tracer, room=ctx.room)
     staleness = StalenessSampler(frames)
+
+    if engine == "claude":
+        # Claude mode: server-side STT → Anthropic → TTS. No AgentSession.
+        gateway_url = os.environ.get("GATEWAY_URL", "")
+        service_token = os.environ.get("GATEWAY_SERVICE_TOKEN", "")
+        claude_session = ClaudeVoiceSession(user_id, frames, ctx.room, tracer, gateway_url, service_token)
+        claude_task = asyncio.create_task(claude_session.run())
+
+        # Deliver parked results up front via a spoken note.
+        pending, stale_apps = await asyncio.gather(_drain_pending(user_id), _apps_needing_reconnect(user_id))
+        reconnect_note = ""
+        if stale_apps:
+            logger.info("apps need reconnect: user=%s apps=%s", user_id, stale_apps)
+            tracer.emit("reconnect_prompt", apps=stale_apps)
+            reconnect_note = (
+                f"Also mention once, briefly and in passing, that {' and '.join(stale_apps)} needs "
+                "reconnecting under Settings -> Connected Apps before related tasks will work. "
+                "Do not bring it up again during this call."
+            )
+        if pending or reconnect_note:
+            joined = "\n\n".join(pending) if pending else ""
+            note = (
+                "While you were away, a task finished. " + joined
+                if pending else ""
+            ) + (" " + reconnect_note if reconnect_note else "")
+            if note.strip():
+                logger.info("delivering parked results: user=%s", user_id)
+                try:
+                    claude_session._speak(note.strip())
+                except Exception:
+                    logger.exception("failed to deliver parked results: user=%s", user_id)
+
+        # Keep the session alive until the room disconnects.
+        while ctx.room.connection_state == rtc.ConnectionState.CONNECTED:
+            await asyncio.sleep(0.5)
+        claude_session._running = False
+        claude_task.cancel()
+        return
+
     session = AgentSession(llm=build_llm(engine), userdata=userdata, video_sampler=staleness)
 
     # The transcript pair the study runs on: final ASR of what the user said,

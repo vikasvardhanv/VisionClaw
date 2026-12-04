@@ -5,7 +5,7 @@
 #   fly apps create visionclaw-agent
 #   fly secrets set LIVEKIT_URL=wss://... LIVEKIT_API_KEY=... LIVEKIT_API_SECRET=... \
 #                   GOOGLE_API_KEY=... GATEWAY_URL=https://api.visionagents.app \
-#                   GATEWAY_SERVICE_TOKEN=... -a visionclaw-agent
+#                   GATEWAY_SERVICE_TOKEN=... ANTHROPIC_API_KEY=sk-ant-... -a visionclaw-agent
 #   fly deploy --local-only
 
 app = 'visionclaw-agent'

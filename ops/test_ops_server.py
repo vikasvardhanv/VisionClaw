@@ -21,6 +21,9 @@ def test_mcp_plain_json_rpc():
         assert "merge_pr" in names
         assert {"trading_status", "trading_digest", "trading_propose", "ask_ceo", "ceo_missions"} <= set(names)
         assert {"fix_project", "job_status", "deploy_project", "testflight_project"} <= set(names)
+        assert {"ask_agentes", "agentes_status", "list_agentes_agents"} <= set(names)
+        r = rpc(c, "tools/call", {"name": "ask_agentes", "arguments": {"agent": "ops", "task": "hi"}})
+        assert "not configured" in r.json()["result"]["content"][0]["text"]
 
 
 def test_fix_job_end_to_end(monkeypatch, tmp_path):

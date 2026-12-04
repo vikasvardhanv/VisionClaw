@@ -80,8 +80,8 @@ vps "cd $V && docker compose up -d --build > /tmp/visionclaw-up.log 2>&1 || { ta
 step "5/6 ops server + CEO"
 vps "cp $D/ops/ops_server.py $D/ops/projects.json $D/ops/Dockerfile /opt/ops/ && echo 'ops server files updated'"
 envcrypt run "$SOPS" -- sh -c \
-  'printf "CEO_INBOX_URL=http://100.120.229.126:8791/chairman\nCEO_INBOX_TOKEN=%s\n" "$CEO_INBOX_TOKEN"' |
-  vps 'umask 077; cd /opt/ops && cp -p ops.secrets ops.secrets.bak.$(date +%s) && { grep -v "^CEO_INBOX_" ops.secrets; cat; } > s.new &&
+  'printf "CEO_INBOX_URL=http://100.120.229.126:8791/chairman\nCEO_INBOX_TOKEN=%s\nAGENTES_MCP_URL=http://100.114.48.60:3010/mcp\nAGENTES_TOKEN=%s\n" "$CEO_INBOX_TOKEN" "${AGENTES_TOKEN:-}"' |
+  vps 'umask 077; cd /opt/ops && cp -p ops.secrets ops.secrets.bak.$(date +%s) && { grep -v "^CEO_INBOX_\|^AGENTES_" ops.secrets; cat; } > s.new &&
     grep -q "^CEO_INBOX_TOKEN=." s.new && chmod 600 s.new && mv s.new ops.secrets || { echo "ops.secrets not updated" >&2; exit 1; }
     ls -t ops.secrets.bak.* 2>/dev/null | tail -n +4 | xargs -r rm -f
     docker compose up -d --build > /tmp/ops-up.log 2>&1 || { tail -30 /tmp/ops-up.log; exit 1; }; tail -1 /tmp/ops-up.log'

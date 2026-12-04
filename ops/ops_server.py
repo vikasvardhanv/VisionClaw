@@ -200,6 +200,49 @@ async def ceo_missions(limit: int = 5) -> str:
     )
 
 
+async def _agentes(tool: str, args: dict, timeout: float = 60) -> str:
+    """One call to agentes.chat's MCP server on Thor (tailnet), as the chairman's personal token."""
+    url, tok = os.environ.get("AGENTES_MCP_URL"), os.environ.get("AGENTES_TOKEN")
+    if not (url and tok):
+        return "agentes.chat is not configured on the ops server (AGENTES_MCP_URL, AGENTES_TOKEN)."
+    body = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": tool, "arguments": args}}
+    try:
+        async with httpx.AsyncClient(timeout=timeout) as c:
+            r = await c.post(url, json=body, headers={"Authorization": f"Bearer {tok}",
+                                                      "Accept": "application/json, text/event-stream"})
+    except httpx.HTTPError as e:
+        return f"Could not reach agentes.chat: {type(e).__name__}."
+    if r.status_code != 200:
+        return f"agentes.chat returned HTTP {r.status_code}."
+    d = r.json()
+    if "error" in d:
+        return f"agentes.chat refused: {d['error'].get('message', '')}"
+    return "\n".join(c.get("text", "") for c in d.get("result", {}).get("content", []))
+
+
+@mcp.tool()
+async def ask_agentes(agent: str, task: str) -> str:
+    """Hands a task to an agent in agentes.chat, the chairman's team of agents on Thor. Those agents
+    keep memory, run routines, use Thor's models and tools, and ask the chairman before anything
+    sensitive (the approval shows in the agentes.chat app). Returns the reply, or status
+    still_running with a task_id for agentes_status, or waiting_approval. `agent` is an agent's
+    handle or id, from list_agentes_agents."""
+    return await _agentes("send_to_agent", {"agent": agent, "message": task, "wait_seconds": 40})
+
+
+@mcp.tool()
+async def agentes_status(task_id: str) -> str:
+    """Reports how a task sent with ask_agentes is going: done (with the reply), still_running or
+    waiting_approval. Read only."""
+    return await _agentes("wait_for_reply", {"task_id": task_id, "timeout_seconds": 20})
+
+
+@mcp.tool()
+async def list_agentes_agents() -> str:
+    """Lists the agents in agentes.chat that ask_agentes can reach, with their roles. Read only."""
+    return await _agentes("list_agents", {}, timeout=20)
+
+
 # ---- Projects: voice request -> repo fix -> deploy -> TestFlight, no taps ----
 # projects.json is both the name map and the allowlist: a project not listed there
 # cannot be touched. Agent Zero (Thor) does the code work; its GitHub token lives

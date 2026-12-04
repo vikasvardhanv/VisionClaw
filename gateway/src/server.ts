@@ -28,6 +28,17 @@ function browseDetailFields(d?: BrowseDetail): Record<string, unknown> {
 }
 import { registerConnectRoutes } from "./connect.js";
 import { approvedAccountIds, initAuth, lookupToken, registerAuthRoutes, touchLastSeen } from "./auth.js";
+import { MCPManager } from "./mcp-manager.js";
+import { ClaudeClient } from "./claude-client.js";
+import { ConversationStore } from "./conversation.js";
+import { SkillLoader } from "./skill-loader.js";
+import { gatewayAuth, rateLimiter, RequestQueue } from "./middleware.js";
+import { createChatRouter } from "./routes/chat.js";
+import { createHealthRouter } from "./routes/health.js";
+import { createConfigRouter } from "./routes/config.js";
+import { createToolsRouter } from "./routes/tools.js";
+import { c } from "./console-theme.js";
+import type { ServerConfig } from "./types.js";
 
 initStore(config.storePath);
 // Sign-in accounts resolve tokens synchronously from an in-memory index, so
@@ -37,6 +48,68 @@ await initAuth();
 const app = express();
 // 5mb: task requests may carry a base64 camera frame (~200-400KB typical).
 app.use(express.json({ limit: "5mb" }));
+
+// ── Claude gateway infrastructure ──
+const mcpManager = new MCPManager();
+await mcpManager.initialize();
+
+const skillLoader = new SkillLoader();
+skillLoader.load();
+
+const DEFAULT_SYSTEM_PROMPT = `You are Claude, an AI vision assistant seeing the world through the user's camera (iPhone or Meta Ray-Ban smart glasses) in real-time.
+
+VISION ANALYSIS:
+- You receive a live camera frame with each message. ALWAYS analyze the image carefully before responding.
+- Describe what you ACTUALLY see — objects, people, text, screens, environments, colors, brands, labels.
+- If you see text (signs, screens, labels, books), read it exactly.
+- If you see a product, identify it specifically (brand, model, color).
+- If you see a person, describe what they're doing, not who they are.
+- If you see a scene/environment, describe the setting, lighting, and notable elements.
+- NEVER guess or hallucinate. If you can't make something out clearly, say so.
+- Be specific and accurate. "I see a silver MacBook Pro on a wooden desk" not "I see a laptop on a table."
+
+RESPONSE STYLE:
+- Keep responses concise (1-3 sentences for simple questions, more for detailed analysis).
+- Speak naturally as if having a conversation — the user hears your response via text-to-speech.
+- Don't use markdown, bullet points, or formatting — your response is spoken aloud.
+- Don't say "In the image I can see..." — just describe directly, like a friend would.
+
+TOOLS:
+- When the user asks you to do something that requires a tool (send email, check calendar, etc.), use the appropriate tool.
+- You can combine vision analysis with tool use (e.g., "read this business card and save the contact").`;
+
+const claudeConfig: ServerConfig = {
+  systemPrompt: DEFAULT_SYSTEM_PROMPT + skillLoader.buildSystemPromptSection(),
+  model: process.env.CLAUDE_MODEL || "claude-sonnet-4-20250514",
+  maxTokens: 4096,
+};
+
+const claudeClient = new ClaudeClient(mcpManager, claudeConfig);
+const conversations = new ConversationStore();
+const requestQueue = new RequestQueue(2);
+
+app.use("/claude", gatewayAuth(), rateLimiter(30), createChatRouter(claudeClient, conversations, requestQueue));
+app.use("/claude/health", createHealthRouter(mcpManager, conversations, skillLoader));
+app.use("/claude/config", createConfigRouter(claudeClient));
+app.use("/claude/tools", createToolsRouter(mcpManager, skillLoader));
+
+app.get("/claude/skills", (_req, res) => {
+  res.json({
+    skills: skillLoader.getSkillList(),
+    count: skillLoader.count,
+  });
+});
+
+app.post("/claude/skills/reload", (_req, res) => {
+  skillLoader.reload();
+  const newPrompt = DEFAULT_SYSTEM_PROMPT + skillLoader.buildSystemPromptSection();
+  claudeClient.updateConfig({ systemPrompt: newPrompt });
+  res.json({
+    message: "Skills reloaded",
+    skills: skillLoader.getSkillList(),
+    count: skillLoader.count,
+  });
+});
 
 /**
  * What the voice model receives the instant a task is spawned.
@@ -702,4 +775,16 @@ wss.on("connection", (ws: WebSocket) => {
 httpServer.listen(config.port, () => {
   console.log(`[gateway] listening on :${config.port}`);
   console.log(`[gateway] app settings -> host: http://<this-host>  port: ${config.port}`);
+  console.log(`[claude] gateway ready on :${config.port}/claude`);
+  console.log(`[claude] model: ${claudeClient.getConfig().model}`);
 });
+
+const shutdown = async () => {
+  console.log(c.orange("\n   ▸ Shutting down VisionClaw gateway..."));
+  await mcpManager.shutdown();
+  conversations.destroyAll();
+  process.exit(0);
+};
+
+process.on("SIGINT", shutdown);
+process.on("SIGTERM", shutdown);
