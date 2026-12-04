@@ -16,6 +16,8 @@
 //
 
 import MWDATCore
+import CoreImage
+import CoreVideo
 import SwiftUI
 import UIKit
 
@@ -24,6 +26,7 @@ struct StreamSessionView: View {
   private let wearablesViewModel: WearablesViewModel?
   @StateObject private var viewModel: StreamSessionViewModel
   @StateObject private var liveKit = LiveKitSession()
+  @StateObject private var claude = ClaudeSessionViewModel.shared
   @AppStorage(CaptureSource.defaultsKey) private var captureSourceRaw = CaptureSource.iPhoneCamera.rawValue
   @AppStorage(IntelligenceEngine.defaultsKey) private var intelligenceRaw = IntelligenceEngine.openai.rawValue
   @AppStorage(SettingsManager.assistiveModeKey) private var assistiveMode = false
@@ -31,6 +34,10 @@ struct StreamSessionView: View {
 
   private var captureSource: CaptureSource {
     CaptureSource(rawValue: captureSourceRaw) ?? .iPhoneCamera
+  }
+
+  private var intelligenceEngine: IntelligenceEngine {
+    IntelligenceEngine(rawValue: intelligenceRaw) ?? .openai
   }
 
   private var glassesPlaceholder: (title: String, caption: String) {
@@ -57,7 +64,10 @@ struct StreamSessionView: View {
 
   var body: some View {
     ZStack {
-      if captureSource == .iPhoneCamera {
+      if intelligenceEngine == .claude {
+        // Claude mode: local STT → Claude gateway → local TTS, no LiveKit.
+        ClaudeModeView(session: claude)
+      } else if captureSource == .iPhoneCamera {
         LiveKitStreamView(session: liveKit)
       } else if viewModel.isStreaming {
         // Glasses are just another camera: same call screen, same agent, with
@@ -93,10 +103,24 @@ struct StreamSessionView: View {
       }
     }
     .task {
-      viewModel.onDecodedFrame = { [weak liveKit] pixelBuffer in
+      viewModel.onDecodedFrame = { [weak liveKit, weak claude] pixelBuffer in
         liveKit?.pushGlassesFrame(pixelBuffer)
+        // In Claude mode, also feed the frame to the session view model as base64 JPEG.
+        if intelligenceEngine == .claude {
+          let ciImage = CIImage(cvPixelBuffer: pixelBuffer)
+          let context = CIContext(options: [.useSoftwareRenderer: true])
+          if let cgImage = context.createCGImage(ciImage, from: ciImage.extent),
+             let uiImage = UIImage(cgImage: cgImage).jpegData(compressionQuality: 0.5) {
+            let b64 = uiImage.base64EncodedString()
+            Task { @MainActor [weak claude] in
+              claude?.setCameraFrame(b64)
+            }
+          }
+        }
       }
-      if captureSource == .iPhoneCamera {
+      if intelligenceEngine == .claude {
+        claude.start()
+      } else if captureSource == .iPhoneCamera {
         await liveKit.start()
       }
     }
@@ -117,11 +141,13 @@ struct StreamSessionView: View {
       }
     }
     .onChange(of: intelligenceRaw) { _ in
-      // The brain is chosen at session start (room-token metadata), so a live
-      // call redials itself to apply the switch -- the user flips a toggle and
-      // three seconds later the other model picks up.
+      // The brain is chosen at session start. Redial LiveKit to apply the
+      // switch; for Claude mode, just restart the Claude session.
       Task {
-        if liveKit.isActive {
+        if intelligenceEngine == .claude {
+          claude.stop()
+          claude.start()
+        } else if liveKit.isActive {
           await liveKit.stop()
           await liveKit.start()
         }
@@ -158,7 +184,11 @@ struct StreamSessionView: View {
     .onChange(of: captureSourceRaw) { newRaw in
       glassesAutoStarted = false
       Task {
-        if CaptureSource(rawValue: newRaw) == .iPhoneCamera {
+        if intelligenceEngine == .claude {
+          // Claude mode doesn't use the camera source switch; just restart Claude.
+          claude.stop()
+          claude.start()
+        } else if CaptureSource(rawValue: newRaw) == .iPhoneCamera {
           if viewModel.isStreaming { await viewModel.stopSession() }
           await liveKit.start()
         } else {

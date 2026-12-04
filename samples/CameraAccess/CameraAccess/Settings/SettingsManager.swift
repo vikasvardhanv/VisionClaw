@@ -17,6 +17,7 @@ enum AgentBackend: String, CaseIterable {
 enum IntelligenceEngine: String, CaseIterable {
   case openai = "openai"
   case gemini = "gemini"
+  case claude = "claude"
 
   static let defaultsKey = "intelligenceEngine"
 
@@ -24,6 +25,7 @@ enum IntelligenceEngine: String, CaseIterable {
     switch self {
     case .openai: return "OpenAI"
     case .gemini: return "Gemini"
+    case .claude: return "Claude"
     }
   }
 }
@@ -67,6 +69,12 @@ final class SettingsManager {
     case speakerOutputEnabled
     case videoStreamingEnabled
     case proactiveNotificationsEnabled
+    case claudeAPIKey
+    case claudeGatewayURL
+    case claudeModel
+    case claudeSystemPrompt
+    case elevenLabsAPIKey
+    case elevenLabsVoiceID
   }
 
   private init() {}
@@ -81,6 +89,40 @@ final class SettingsManager {
   var geminiSystemPrompt: String {
     get { defaults.string(forKey: Key.geminiSystemPrompt.rawValue) ?? "" }
     set { defaults.set(newValue, forKey: Key.geminiSystemPrompt.rawValue) }
+  }
+
+  // MARK: - Claude
+
+  var claudeAPIKey: String {
+    get { defaults.string(forKey: Key.claudeAPIKey.rawValue) ?? Secrets.claudeAPIKey }
+    set { defaults.set(newValue, forKey: Key.claudeAPIKey.rawValue) }
+  }
+
+  var claudeGatewayURL: String {
+    get { defaults.string(forKey: Key.claudeGatewayURL.rawValue) ?? Secrets.claudeGatewayURL }
+    set { defaults.set(newValue, forKey: Key.claudeGatewayURL.rawValue) }
+  }
+
+  var claudeModel: String {
+    get { defaults.string(forKey: Key.claudeModel.rawValue) ?? Secrets.claudeModel }
+    set { defaults.set(newValue, forKey: Key.claudeModel.rawValue) }
+  }
+
+  var claudeSystemPrompt: String {
+    get { defaults.string(forKey: Key.claudeSystemPrompt.rawValue) ?? Secrets.claudeSystemPrompt }
+    set { defaults.set(newValue, forKey: Key.claudeSystemPrompt.rawValue) }
+  }
+
+  // MARK: - ElevenLabs TTS
+
+  var elevenLabsAPIKey: String {
+    get { defaults.string(forKey: Key.elevenLabsAPIKey.rawValue) ?? "" }
+    set { defaults.set(newValue, forKey: Key.elevenLabsAPIKey.rawValue) }
+  }
+
+  var elevenLabsVoiceID: String {
+    get { defaults.string(forKey: Key.elevenLabsVoiceID.rawValue) ?? "" }
+    set { defaults.set(newValue, forKey: Key.elevenLabsVoiceID.rawValue) }
   }
 
   // MARK: - OpenClaw
@@ -233,7 +275,9 @@ final class SettingsManager {
                 .openClawHookToken, .openClawGatewayToken, .cloudGatewayURL, .cloudGatewayToken,
                 .accountEmail, .accountStatus,
                 .speakerOutputEnabled, .videoStreamingEnabled,
-                .proactiveNotificationsEnabled] {
+                .proactiveNotificationsEnabled,
+                .claudeAPIKey, .claudeGatewayURL, .claudeModel, .claudeSystemPrompt,
+                .elevenLabsAPIKey, .elevenLabsVoiceID] {
       defaults.removeObject(forKey: key.rawValue)
     }
     defaults.removeObject(forKey: Self.assistiveModeKey)

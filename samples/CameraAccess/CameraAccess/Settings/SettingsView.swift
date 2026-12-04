@@ -46,6 +46,9 @@ struct SettingsView: View {
   @State private var accountEmail: String?
   @State private var showResetConfirmation = false
   @State private var gatewayStatus: GatewayStatus = .checking
+  @State private var claudeAPIKey: String = ""
+  @State private var claudeGatewayURL: String = ""
+  @State private var claudeModel: String = ""
   // Applies immediately rather than on Save: the root view observes the same
   // key and swaps the capture pipeline live.
   @AppStorage(CaptureSource.defaultsKey) private var captureSourceRaw = CaptureSource.iPhoneCamera.rawValue
@@ -71,7 +74,9 @@ struct SettingsView: View {
 
         Section(header: Text("Intelligence"), footer: Text(intelligenceRaw == IntelligenceEngine.openai.rawValue
           ? "OpenAI gpt-realtime. Applies to the next call."
-          : "Google Gemini Live. Applies to the next call.")) {
+          : intelligenceRaw == IntelligenceEngine.gemini.rawValue
+          ? "Google Gemini Live. Applies to the next call."
+          : "Claude via HTTP gateway. Uses local STT + TTS. Applies to the next call.")) {
           Picker("Model", selection: $intelligenceRaw) {
             ForEach(IntelligenceEngine.allCases, id: \.rawValue) { engine in
               Text(engine.label).tag(engine.rawValue)
@@ -157,6 +162,42 @@ struct SettingsView: View {
               }
             }
           }
+
+          // Claude settings: API key and gateway URL for the /claude routes.
+          Section(header: Text("Claude")) {
+            DisclosureGroup("Claude settings") {
+              VStack(alignment: .leading, spacing: 4) {
+                Text("API Key")
+                  .font(.caption)
+                  .foregroundColor(.secondary)
+                SecureField("sk-ant-...", text: $claudeAPIKey)
+                  .autocapitalization(.none)
+                  .disableAutocorrection(true)
+                  .font(.system(.body, design: .monospaced))
+              }
+
+              VStack(alignment: .leading, spacing: 4) {
+                Text("Gateway URL")
+                  .font(.caption)
+                  .foregroundColor(.secondary)
+                TextField("http://Mac.local:18790", text: $claudeGatewayURL)
+                  .autocapitalization(.none)
+                  .disableAutocorrection(true)
+                  .keyboardType(.URL)
+                  .font(.system(.body, design: .monospaced))
+              }
+
+              VStack(alignment: .leading, spacing: 4) {
+                Text("Model")
+                  .font(.caption)
+                  .foregroundColor(.secondary)
+                TextField("claude-sonnet-4-20250514", text: $claudeModel)
+                  .autocapitalization(.none)
+                  .disableAutocorrection(true)
+                  .font(.system(.body, design: .monospaced))
+              }
+            }
+          }
         }
 
         Section {
@@ -233,6 +274,9 @@ struct SettingsView: View {
     cloudGatewayURL = settings.cloudGatewayURL
     cloudGatewayToken = settings.cloudGatewayToken
     accountEmail = settings.accountEmail
+    claudeAPIKey = settings.claudeAPIKey
+    claudeGatewayURL = settings.claudeGatewayURL
+    claudeModel = settings.claudeModel
   }
 
   /// Drops the gateway credential; the sign-in gate returns at next launch.
@@ -248,5 +292,8 @@ struct SettingsView: View {
   private func save() {
     settings.cloudGatewayURL = cloudGatewayURL.trimmingCharacters(in: .whitespacesAndNewlines)
     settings.cloudGatewayToken = cloudGatewayToken.trimmingCharacters(in: .whitespacesAndNewlines)
+    settings.claudeAPIKey = claudeAPIKey.trimmingCharacters(in: .whitespacesAndNewlines)
+    settings.claudeGatewayURL = claudeGatewayURL.trimmingCharacters(in: .whitespacesAndNewlines)
+    settings.claudeModel = claudeModel.trimmingCharacters(in: .whitespacesAndNewlines)
   }
 }
