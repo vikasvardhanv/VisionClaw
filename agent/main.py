@@ -1126,10 +1126,112 @@ class ClaudeVoiceSession:
         self._speak(reply)
 
 
-def build_llm(engine: str):
-    if engine == "claude":
-        return None  # Claude uses ClaudeVoiceSession, not AgentSession
-    if engine == "openai":
+# ── Thor voice engine (chairman): our models end to end ─────────────────────
+# Speech in: faster-whisper on this box. Reasoning: the gateway's chairman turn,
+# which runs on Thor. Speech out: Qwen3-TTS on Thor, published to the room as audio.
+THOR_TTS_URL = os.environ.get("THOR_TTS_URL", "http://100.114.48.60:8190").rstrip("/")
+THOR_TTS_SPEAKER = os.environ.get("THOR_TTS_SPEAKER", "Serena")
+
+
+class ThorVoiceSession(ClaudeVoiceSession):
+    """Server-side voice loop for chairman mode. Inherits the mic buffering from
+    ClaudeVoiceSession and replaces the reasoning and speech steps."""
+
+    def __init__(self, user_id: str, frames: FrameHolder, room: rtc.Room,
+                 tracer: "Tracer", gateway_url: str, service_token: str):
+        self.user_id = user_id
+        self.frames = frames
+        self.room = room
+        self.tracer = tracer
+        self.gateway_url = gateway_url.rstrip("/")
+        self.service_token = service_token
+        self._stt = WhisperModel("base", device="cpu", compute_type="int8")
+        self._running = False
+        self._audio_buf = bytearray()
+        self._source: rtc.AudioSource | None = None
+        self._speak_lock = asyncio.Lock()
+
+    async def _ask(self, text: str) -> str:
+        headers = {"Authorization": f"Bearer {self.service_token}",
+                   "X-User-Id": self.user_id, "X-Chairman": "1"}
+        body = {"messages": [{"role": "user", "content": text}]}
+        try:
+            async with aiohttp.ClientSession() as http:
+                async with http.post(f"{self.gateway_url}/v1/chat/completions", json=body,
+                                     headers=headers,
+                                     timeout=aiohttp.ClientTimeout(total=200)) as resp:
+                    data = await resp.json(content_type=None)
+                    if resp.status != 200:
+                        raise RuntimeError(f"gateway {resp.status}: {str(data)[:200]}")
+            return data["choices"][0]["message"]["content"].strip() or "I didn't catch that."
+        except Exception:
+            logger.exception("chairman turn failed")
+            return "EDITH could not reach the model just now. Try again."
+
+    async def _synthesize(self, text: str) -> tuple[int, int, bytes]:
+        """Qwen3-TTS on Thor (Gradio). Returns (sample_rate, channels, pcm16)."""
+        import io
+        import wave
+        async with aiohttp.ClientSession() as http:
+            async with http.post(f"{THOR_TTS_URL}/gradio_api/call/run_instruct",
+                                 json={"data": [text, "English", THOR_TTS_SPEAKER, ""]},
+                                 timeout=aiohttp.ClientTimeout(total=30)) as resp:
+                event_id = (await resp.json())["event_id"]
+            async with http.get(f"{THOR_TTS_URL}/gradio_api/call/run_instruct/{event_id}",
+                                timeout=aiohttp.ClientTimeout(total=180)) as resp:
+                raw = await resp.text()
+            file_url = None
+            for line in raw.splitlines():
+                if line.startswith("data:"):
+                    payload = json.loads(line[5:].strip() or "null")
+                    if payload and isinstance(payload[0], dict):
+                        file_url = payload[0].get("url")
+            if not file_url or "/gradio_api/file=" not in file_url:
+                raise RuntimeError(f"Thor TTS returned no audio: {raw[:200]}")
+            path = file_url.split("/gradio_api/file=", 1)[1]
+            async with http.get(f"{THOR_TTS_URL}/gradio_api/file={path}",
+                                timeout=aiohttp.ClientTimeout(total=60)) as resp:
+                wav = await resp.read()
+        with wave.open(io.BytesIO(wav), "rb") as w:
+            if w.getsampwidth() != 2:
+                raise RuntimeError(f"Thor TTS wav is not 16-bit: {w.getsampwidth()} bytes")
+            return w.getframerate(), w.getnchannels(), w.readframes(w.getnframes())
+
+    async def _play(self, rate: int, channels: int, pcm: bytes) -> None:
+        if self._source is None:
+            self._source = rtc.AudioSource(rate, channels)
+            track = rtc.LocalAudioTrack.create_audio_track("edith-voice", self._source)
+            await self.room.local_participant.publish_track(track)
+        step = rate // 100 * channels * 2  # 10 ms of audio per frame
+        for i in range(0, len(pcm), step):
+            chunk = pcm[i:i + step]
+            frame = rtc.AudioFrame(data=chunk, sample_rate=rate, num_channels=channels,
+                                   samples_per_channel=len(chunk) // (2 * channels))
+            await self._source.capture_frame(frame)
+
+    async def _speak_async(self, text: str) -> None:
+        async with self._speak_lock:
+            try:
+                rate, channels, pcm = await self._synthesize(text)
+                await self._play(rate, channels, pcm)
+            except Exception:
+                logger.exception("Thor TTS failed")
+
+    def _speak(self, text: str) -> None:
+        # Sync entry point, used by the parked-results path in entrypoint().
+        asyncio.ensure_future(self._speak_async(text))
+
+    async def _process_audio(self, pcm16: bytes) -> None:
+        text = await self._transcribe(pcm16)
+        if not text or len(text) < 2:
+            return
+        self.tracer.emit("user_utterance", text=text)
+        reply = await self._ask(text)
+        self.tracer.emit("agent_utterance", text=reply)
+        await self._speak_async(reply)
+
+
+CARD_TOOL_SCHEMA = {
     "name": "show_card",
     "description": (
         "Display a visual card on the user's screen alongside your speech. Use it when visual "
@@ -1270,6 +1372,9 @@ async def entrypoint(ctx: JobContext):
     except json.JSONDecodeError:
         meta = {}
     engine = meta.get("engine", "gemini")
+    # Chairman mode runs entirely on Thor: speech in, reasoning, speech out.
+    if meta.get("chairman") is True:
+        engine = "thor"
     # What the client said it was capturing. The observed track name is better
     # evidence, but a glasses call whose glasses never stream publishes no video
     # track at all, so without this those sessions would go unlabelled -- and
@@ -1383,11 +1488,13 @@ async def entrypoint(ctx: JobContext):
     userdata = Userdata(user_id=user_id, frames=frames, tracer=tracer, room=ctx.room)
     staleness = StalenessSampler(frames)
 
-    if engine == "claude":
-        # Claude mode: server-side STT → Anthropic → TTS. No AgentSession.
+    if engine in ("claude", "thor"):
+        # Claude mode: server-side STT → Anthropic → TTS. Thor (chairman): STT → Thor → Thor TTS.
+        # No AgentSession.
         gateway_url = os.environ.get("GATEWAY_URL", "")
         service_token = os.environ.get("GATEWAY_SERVICE_TOKEN", "")
-        claude_session = ClaudeVoiceSession(user_id, frames, ctx.room, tracer, gateway_url, service_token)
+        session_cls = ThorVoiceSession if engine == "thor" else ClaudeVoiceSession
+        claude_session = session_cls(user_id, frames, ctx.room, tracer, gateway_url, service_token)
         claude_task = asyncio.create_task(claude_session.run())
 
         # Deliver parked results up front via a spoken note.

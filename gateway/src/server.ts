@@ -7,6 +7,7 @@ import { config, isChairman } from "./config.js";
 import { initStore, saveStore, userResources } from "./store.js";
 import { chairmanKey, ensureUser } from "./provision.js";
 import { runTurn, runTurnStreaming, queueContext, drainContext, type TurnStats } from "./turn.js";
+import { runThorChat } from "./thor.js";
 import { registerSocket, notifyUser, queuePending, drainPending } from "./notify.js";
 import { appendTrace, readTrace } from "./trace.js";
 import { startBrowse, awaitBrowse, browseEnabled, type BrowseDetail } from "./browse.js";
@@ -226,6 +227,34 @@ app.post("/v1/chat/completions", async (req, res) => {
   // chairman ever gets the ops agent -- for anyone else the header is ignored.
   const chairman = req.header("x-chairman") === "1" && isChairman(userId);
   const sessionOwner = chairman ? chairmanKey(userId) : userId;
+
+  // Chairman turns run on Thor (our models), not on Anthropic Managed Agents.
+  if (chairman) {
+    let reply: string;
+    try {
+      reply = await runThorChat(userId, lastUser);
+    } catch (err) {
+      console.error("[chat] thor turn failed:", err);
+      res.status(502).json({ error: { message: "thor backend error" } });
+      return;
+    }
+    const id = `chatcmpl-${randomUUID()}`;
+    const created = Math.floor(Date.now() / 1000);
+    if (req.body?.stream === true) {
+      res.setHeader("Content-Type", "text/event-stream");
+      res.setHeader("Cache-Control", "no-cache");
+      res.write(`data: ${JSON.stringify({ id, object: "chat.completion.chunk", created, model: "edith-thor",
+        choices: [{ index: 0, delta: { role: "assistant", content: reply }, finish_reason: null }] })}\n\n`);
+      res.write(`data: ${JSON.stringify({ id, object: "chat.completion.chunk", created, model: "edith-thor",
+        choices: [{ index: 0, delta: {}, finish_reason: "stop" }] })}\n\n`);
+      res.write("data: [DONE]\n\n");
+      res.end();
+    } else {
+      res.json({ id, object: "chat.completion", created, model: "edith-thor",
+        choices: [{ index: 0, message: { role: "assistant", content: reply }, finish_reason: "stop" }] });
+    }
+    return;
+  }
 
   // ---- streaming path (OpenAI-style SSE chunks) ----
   if (req.body?.stream === true) {
