@@ -124,7 +124,7 @@ struct StreamSessionView: View {
         await liveKit.start()
       }
     }
-    .onChange(of: viewModel.streamingStatus) { status in
+    .onChange(of: viewModel.streamingStatus, initial: false) { _, status in
       // Glasses mode: the call rides the DAT stream's lifecycle. Open the room
       // only once frames are actually flowing (.streaming), so the buffer-track
       // publish has a frame to settle its dimensions instead of timing out. A
@@ -140,7 +140,7 @@ struct StreamSessionView: View {
         }
       }
     }
-    .onChange(of: intelligenceRaw) { _ in
+    .onChange(of: intelligenceRaw, initial: false) { _, _ in
       // The brain is chosen at session start. Redial LiveKit to apply the
       // switch; for Claude mode, just restart the Claude session.
       Task {
@@ -153,7 +153,7 @@ struct StreamSessionView: View {
         }
       }
     }
-    .onChange(of: assistiveMode) { _ in
+    .onChange(of: assistiveMode, initial: false) { _, _ in
       // The prompt profile is fixed at session start too; redial like an
       // engine switch so the change is heard on the very next reply.
       Task {
@@ -181,7 +181,7 @@ struct StreamSessionView: View {
         if liveKit.isActive { await liveKit.stop() }
       }
     }
-    .onChange(of: captureSourceRaw) { newRaw in
+    .onChange(of: captureSourceRaw, initial: false) { _, newRaw in
       glassesAutoStarted = false
       Task {
         if intelligenceEngine == .claude {
@@ -196,7 +196,7 @@ struct StreamSessionView: View {
         }
       }
     }
-    .onChange(of: viewModel.glassesIssue) { issue in
+    .onChange(of: viewModel.glassesIssue, initial: false) { _, issue in
       // The placeholder is the app's only voice for a dropped glasses link, so
       // read it out -- otherwise losing the stream is silent.
       guard captureSource == .glasses,

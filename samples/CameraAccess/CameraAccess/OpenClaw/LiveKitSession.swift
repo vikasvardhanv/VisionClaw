@@ -739,7 +739,10 @@ extension LiveKitSession: RoomDelegate {
 /// screen. Conversion to UIImage happens only when a pin is taken.
 final class LatestFrameGrabber: VideoRenderer {
   private let lock = NSLock()
-  private var latestFrame: VideoFrame?
+  private final class FrameBox: @unchecked Sendable {
+    var frame: VideoFrame?
+  }
+  private let latestFrame = FrameBox()
 
   var isAdaptiveStreamEnabled: Bool { false }
   var adaptiveStreamSize: CGSize { .zero }
@@ -748,7 +751,7 @@ final class LatestFrameGrabber: VideoRenderer {
 
   func render(frame: VideoFrame) {
     lock.lock()
-    latestFrame = frame
+    latestFrame.frame = frame
     lock.unlock()
   }
 
@@ -758,7 +761,7 @@ final class LatestFrameGrabber: VideoRenderer {
 
   func latestImage() -> UIImage? {
     lock.lock()
-    let frame = latestFrame
+    let frame = latestFrame.frame
     lock.unlock()
     guard let frame, let pixelBuffer = frame.toCVPixelBuffer() else { return nil }
     var ciImage = CIImage(cvPixelBuffer: pixelBuffer)

@@ -55,6 +55,7 @@ struct EDITHHomeView: View {
         if cameraOn { visionHUD }
         Spacer()
         sourceButtons
+        autonomousStatus
         voiceDock
       }
       if isMeetingExpanded { meetingPanel }
@@ -109,6 +110,19 @@ struct EDITHHomeView: View {
           .lineLimit(1)
           .frame(maxWidth: .infinity)
       }
+      Button {
+        if edith.isAutonomousMode {
+          edith.disableAutonomousMode()
+        } else {
+          edith.enableAutonomousMode()
+        }
+      } label: {
+        Label(edith.isAutonomousMode ? "Autonomous On" : "Autonomous Off",
+              systemImage: edith.isAutonomousMode ? "brain.head.profile" : "brain")
+          .frame(maxWidth: .infinity)
+      }
+      .accessibilityHint("Toggles EDITH autonomous mode with wake word detection")
+      .foregroundColor(edith.isAutonomousMode ? .green : .white)
     }
     .font(.system(size: 14, weight: .semibold))
     .foregroundColor(.white)
@@ -119,6 +133,31 @@ struct EDITHHomeView: View {
     .cornerRadius(14)
     .padding(.horizontal, 16)
     .padding(.bottom, 10)
+  }
+
+  // MARK: - Autonomous status
+  private var autonomousStatus: some View {
+    VStack(spacing: 4) {
+      if edith.isAutonomousMode {
+        HStack(spacing: 6) {
+          Circle()
+            .fill(edith.autonomousTaskStatus.contains("Error") || edith.autonomousTaskStatus.contains("failed") ? Color.red : Color.green)
+            .frame(width: 7, height: 7)
+          Text(edith.autonomousTaskStatus)
+            .font(.system(size: 11, weight: .medium, design: .monospaced))
+            .foregroundColor(.white.opacity(0.8))
+            .lineLimit(1)
+        }
+        if !edith.autonomousLastResult.isEmpty {
+          Text(edith.autonomousLastResult)
+            .font(.system(size: 10, weight: .medium))
+            .foregroundColor(.cyan)
+            .lineLimit(2)
+        }
+      }
+    }
+    .padding(.horizontal, 16)
+    .padding(.top, 4)
   }
 
   // MARK: - Camera with Thor boxes

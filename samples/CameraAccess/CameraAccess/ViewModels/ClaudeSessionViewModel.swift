@@ -40,7 +40,7 @@ final class ClaudeSessionViewModel: ObservableObject {
     claudeResponse = ""
     conversationId = nil
 
-    Task {
+    Task { [weak self] in
       do {
         try await speech.startTranscribing()
         speech.onFinalTranscript = { [weak self] text in

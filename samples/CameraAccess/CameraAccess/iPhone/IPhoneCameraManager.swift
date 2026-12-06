@@ -66,7 +66,7 @@ class IPhoneCameraManager: NSObject {
     if let connection = videoOutput.connection(with: .video) {
       if #available(iOS 17.0, *), connection.isVideoRotationAngleSupported(90) {
         connection.videoRotationAngle = 90
-      } else if connection.isVideoOrientationSupported {
+      } else {
         connection.videoOrientation = .portrait
       }
     }

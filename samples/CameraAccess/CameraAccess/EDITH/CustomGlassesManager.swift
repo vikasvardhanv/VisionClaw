@@ -227,11 +227,11 @@ public class CustomGlassesManager: NSObject, ObservableObject {
     activePeripheral?.delegate = self
 
     // 8-second safety timeout
-    connectTimeoutTimer = Timer.scheduledTimer(withTimeInterval: 8.0, repeats: false) { [weak self] _ in
+    connectTimeoutTimer = Timer.scheduledTimer(withTimeInterval: 8.0, repeats: false) { [weak self, peripheral] _ in
       Task { @MainActor [weak self] in
         guard let self else { return }
         if self.state == .connecting {
-          NSLog("[CustomGlasses] Connection to %@ timed out after 8s", name)
+          NSLog("[CustomGlasses] Connection to %@ timed out after 8s", peripheral.name ?? "Glasses")
           self.centralManager.cancelPeripheralConnection(peripheral)
           self.state = .disconnected
           self.connectingUUID = nil
@@ -301,7 +301,7 @@ public class CustomGlassesManager: NSObject, ObservableObject {
           UserDefaults.standard.set(peripheral.identifier.uuidString, forKey: "LastConnectedGlassesUUID")
 
           // Allow GATT discovery (OdmNotifyRetrieveFinish) to settle before querying battery
-          DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
+          DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self, peripheral] in
             GlassesSDKWrapper.shared().setupDateTime { _ in }
             GlassesSDKWrapper.shared().getDeviceBattery { level, charging in
               Task { @MainActor [weak self] in

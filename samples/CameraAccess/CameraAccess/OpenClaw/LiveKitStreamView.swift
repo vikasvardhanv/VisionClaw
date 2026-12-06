@@ -254,7 +254,7 @@ struct LiveKitStreamView: View {
     // haptics are opt-in, so speech is the only signal that always lands.
     // Assistive mode adds a short sound to the same transitions (Earcons plays
     // nothing when it is off), for users who do not run VoiceOver at all.
-    .onChange(of: session.state) { newState in
+    .onChange(of: session.state, initial: false) { _, newState in
       switch newState {
       case .connected:
         A11y.announce("Session started")
@@ -269,7 +269,7 @@ struct LiveKitStreamView: View {
         break
       }
     }
-    .onChange(of: session.agentStatus) { status in
+    .onChange(of: session.agentStatus, initial: false) { _, status in
       switch status {
       case .waiting:
         A11y.announce("Waiting for agent")
@@ -282,7 +282,7 @@ struct LiveKitStreamView: View {
         break
       }
     }
-    .onChange(of: session.frozenFrame != nil) { isFrozen in
+    .onChange(of: session.frozenFrame != nil, initial: false) { _, isFrozen in
       A11y.announce(isFrozen ? "Frame frozen" : "Returned to live")
       if isFrozen { Earcons.play(.captured) }
     }

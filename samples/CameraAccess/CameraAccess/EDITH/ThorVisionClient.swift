@@ -186,38 +186,62 @@ public class ThorVisionClient: ObservableObject {
     pathMonitor.start(queue: monitorQueue)
   }
 
-  /// Concurrently probes candidate hosts with a lightweight /health ping to instantly discover the fastest reachable host
-  public func probeFastestHost() async {
-    let now = Date()
-    guard now.timeIntervalSince(lastProbedTime) >= 3.0 else { return }
-    lastProbedTime = now
+    /// Concurrently probes candidate hosts with a lightweight /health ping to instantly discover the fastest reachable host
+    public func probeFastestHost() async {
+      let now = Date()
+      guard now.timeIntervalSince(lastProbedTime) >= 2.0 else { return }
+      lastProbedTime = now
 
-    let hosts = self.candidateHosts
-    let session = self.session
-    await withTaskGroup(of: String?.self) { group in
-      for host in hosts {
-        group.addTask {
-          guard let url = URL(string: "\(host)/health") else { return nil }
-          var req = URLRequest(url: url)
-          req.timeoutInterval = host.contains("192.168.") ? 1.2 : 2.5
-          req.networkServiceType = .responsiveAV
-          if let (_, resp) = try? await session.data(for: req),
-             let http = resp as? HTTPURLResponse, http.statusCode == 200 {
-            return host
+      let hosts = self.candidateHosts
+      let session = self.session
+      await withTaskGroup(of: String?.self) { group in
+        for host in hosts {
+          group.addTask {
+            guard let url = URL(string: "\(host)/health") else { return nil }
+            var req = URLRequest(url: url)
+            // Longer timeout for public HTTPS (TLS handshake), shorter for LAN
+            req.timeoutInterval = host.contains("192.168.") || host.contains("10.") || host.contains("172.") ? 1.5 : 4.0
+            req.networkServiceType = .responsiveAV
+            if let (_, resp) = try? await session.data(for: req),
+               let http = resp as? HTTPURLResponse, http.statusCode == 200 {
+              return host
+            }
+            return nil
           }
-          return nil
+        }
+
+        for await winner in group {
+          if let reachable = winner {
+            if self.activeVerifiedHost != reachable {
+              NSLog("[ThorVision] Fast probe selected reachable host: %@", reachable)
+              self.activeVerifiedHost = reachable
+            }
+            break
+          }
         }
       }
-
-      for await winner in group {
-        if let reachable = winner {
-          if self.activeVerifiedHost != reachable {
-            NSLog("[ThorVision] Fast probe selected reachable host: %@", reachable)
-            self.activeVerifiedHost = reachable
-          }
-          break
-        }
+      if let host = activeVerifiedHost, host != warmedHost {
+        warmedHost = host
+        Task.detached { [session] in await Self.warmModels(host: host, session: session) }
       }
+    }
+
+  private var warmedHost: String?
+
+  /// Thor loads YOLO (~3s) and LocateAnything (~28s) on first use. Fire one tiny request at each so the first real camera frame is fast.
+  private static func warmModels(host: String, session: URLSession) async {
+    // 64x64 JPEG
+    let tiny = "/9j/4AAQSkZJRgABAQAASABIAAD/4QCARXhpZgAATU0AKgAAAAgABAEaAAUAAAABAAAAPgEbAAUAAAABAAAARgEoAAMAAAABAAIAAIdpAAQAAAABAAAATgAAAAAAAABIAAAAAQAAAEgAAAABAAOgAQADAAAAAQABAACgAgAEAAAAAQAAAECgAwAEAAAAAQAAAEAAAAAA/+0AOFBob3Rvc2hvcCAzLjAAOEJJTQQEAAAAAAAAOEJJTQQlAAAAAAAQ1B2M2Y8AsgTpgAmY7PhCfv/AABEIAEAAQAMBIgACEQEDEQH/xAAfAAABBQEBAQEBAQAAAAAAAAAAAQIDBAUGBwgJCgv/xAC1EAACAQMDAgQDBQUEBAAAAX0BAgMABBEFEiExQQYTUWEHInEUMoGRoQgjQrHBFVLR8CQzYnKCCQoWFxgZGiUmJygpKjQ1Njc4OTpDREVGR0hJSlNUVVZXWFlaY2RlZmdoaWpzdHV2d3h5eoOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4eLj5OXm5+jp6vHy8/T19vf4+fr/xAAfAQADAQEBAQEBAQEBAAAAAAAAAQIDBAUGBwgJCgv/xAC1EQACAQIEBAMEBwUEBAABAncAAQIDEQQFITEGEkFRB2FxEyIygQgUQpGhscEJIzNS8BVictEKFiQ04SXxFxgZGiYnKCkqNTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqCg4SFhoeIiYqSk5SVlpeYmZqio6Slpqeoqaqys7S1tre4ubrCw8TFxsfIycrS09TV1tfY2dri4+Tl5ufo6ery8/T19vf4+fr/2wBDAA8PDw8PDxoPDxokGhoaJDEkJCQkMT4xMTExMT5LPj4+Pj4+S0tLS0tLS0taWlpaWlppaWlpaXZ2dnZ2dnZ2dnb/2wBDARITEx4cHjQcHDR7VEVUe3t7e3t7e3t7e3t7e3t7e3t7e3t7e3t7e3t7e3t7e3t7e3t7e3t7e3t7e3t7e3t7e3v/3QAEAAT/2gAMAwEAAhEDEQA/APQ6KKKACiiigAooooAKKKKAP//Q9DrB1S+ERmh3YPlnAHXcen881uO2xC57AmvN43YXzy3mW8xtw9wTg4+mCKzqSstDejFN3Z6BYSSTWcUkowxQZz61aqt5hMauD94E04S4xkHliO3FWjGW5PRUAmwoJU85z7UgZpjlSVGOn1piLFFV/O2Ku4Zyuc1Mjb1DDvQB/9H0JlDqVPQjFcjrWnrE1pKjYCHY3HXvXX1R1Cy+3QrFu2lXDA/Tr+lTJXWhpTlZq+xYMXyIi9Fx+VRhZWxuQD589c496tUVRmVNkzD5lAznPPvkU8LKjEqM59/Tp+dWKKAKRhkfaWUAhcev4VaiUrGqt1Ap9FAH/9L0OiiigAooooAKKKKACiiigD//2Q=="
+    for (model, route, prompt) in [("yolo-ambient", "fast-ambient", nil), ("locate-anything-3b", "locate-grounding", "person")] as [(String, String, String?)] {
+      guard let url = URL(string: "\(host)/v1/vision/analyze") else { continue }
+      var req = URLRequest(url: url)
+      req.httpMethod = "POST"
+      req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+      req.timeoutInterval = 60
+      var body: [String: Any] = ["image_base64": tiny, "model": model, "route": route, "conf_threshold": 0.25, "return_annotated": false, "return_crops": false, "focus_zone_scale": 0.5]
+      if let prompt { body["prompt"] = prompt }
+      req.httpBody = try? JSONSerialization.data(withJSONObject: body)
+      _ = try? await session.data(for: req)
     }
   }
 
@@ -309,25 +333,13 @@ public class ThorVisionClient: ObservableObject {
       list.append(custom)
     }
 
-    if isCellular {
-      // On cellular (5G/LTE), private 192.168 LAN is unroutable. Prioritize Public HTTPS!
-      if !list.contains(Secrets.thorVisionPublicHost) {
-        list.append(Secrets.thorVisionPublicHost)
-      }
-      if !list.contains(Secrets.thorVisionTailscaleHost) {
-        list.append(Secrets.thorVisionTailscaleHost)
-      }
-    } else {
-      // Prioritize Public HTTPS (always routable with valid TLS), then Tailscale, then local LAN
-      if !list.contains(Secrets.thorVisionPublicHost) {
-        list.append(Secrets.thorVisionPublicHost)
-      }
-      if !list.contains(Secrets.thorVisionTailscaleHost) {
-        list.append(Secrets.thorVisionTailscaleHost)
-      }
-      if !list.contains(Secrets.thorVisionHost) {
-        list.append(Secrets.thorVisionHost)
-      }
+    // Thor direct HTTP only. The vision domain is not used: its origin does not answer.
+    // Tailscale works on cellular and Wi-Fi. LAN is added on Wi-Fi only (192.168 is unroutable on cellular).
+    if !list.contains(Secrets.thorVisionTailscaleHost) {
+      list.append(Secrets.thorVisionTailscaleHost)
+    }
+    if !isCellular && !list.contains(Secrets.thorVisionHost) {
+      list.append(Secrets.thorVisionHost)
     }
 
     return list
@@ -341,8 +353,7 @@ public class ThorVisionClient: ObservableObject {
     if !custom.isEmpty && !Secrets.staleThorHosts.contains(where: custom.contains) {
       return custom
     }
-    // Safe global default that works on all Wi-Fi networks and cellular
-    return Secrets.thorVisionPublicHost
+    return Secrets.thorVisionTailscaleHost
   }
 
   /// Sends a camera frame to Thor YOLOv8 + Supervision (or LocateAnything) for object detection & annotation
@@ -416,11 +427,11 @@ public class ThorVisionClient: ObservableObject {
       request.timeoutInterval = 45
     } else {
       // Live ambient scan stream:
-      // If attempting a local IP on a foreign Wi-Fi, time out fast (1.2s) so we immediately failover to public HTTPS!
+      // If attempting a local IP on a foreign Wi-Fi, time out fast so we immediately failover to public HTTPS!
       if host.contains("192.168.") || host.contains("10.") || host.contains("172.") {
-        request.timeoutInterval = 1.2
+        request.timeoutInterval = 2.5
       } else {
-        request.timeoutInterval = 3.5
+        request.timeoutInterval = 5.0
       }
     }
 
@@ -654,7 +665,7 @@ public class ThorVisionClient: ObservableObject {
     request.httpMethod = "POST"
     request.setValue("application/json", forHTTPHeaderField: "Content-Type")
     request.networkServiceType = .responsiveAV
-    request.timeoutInterval = 45.0
+    request.timeoutInterval = 60.0
     request.httpBody = try JSONSerialization.data(withJSONObject: payload)
 
     let (data, response) = try await session.data(for: request)
@@ -699,7 +710,7 @@ public class ThorVisionClient: ObservableObject {
       gateReq.httpMethod = "POST"
       gateReq.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
       gateReq.networkServiceType = .responsiveAV
-      gateReq.timeoutInterval = 4.0
+      gateReq.timeoutInterval = 6.0
       gateReq.httpBody = bodyData
       if let (gData, gResp) = try? await session.data(for: gateReq),
          let gHttp = gResp as? HTTPURLResponse, gHttp.statusCode == 200, gData.count > 100 {
@@ -713,7 +724,7 @@ public class ThorVisionClient: ObservableObject {
       piperReq.httpMethod = "POST"
       piperReq.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
       piperReq.networkServiceType = .responsiveAV
-      piperReq.timeoutInterval = 2.0
+      piperReq.timeoutInterval = 4.0
       piperReq.httpBody = bodyData
       if let (pData, pResp) = try? await session.data(for: piperReq),
          let pHttp = pResp as? HTTPURLResponse, pHttp.statusCode == 200, pData.count > 100 {
@@ -727,7 +738,7 @@ public class ThorVisionClient: ObservableObject {
       qwenReq.httpMethod = "POST"
       qwenReq.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
       qwenReq.networkServiceType = .responsiveAV
-      qwenReq.timeoutInterval = 4.0
+      qwenReq.timeoutInterval = 6.0
       qwenReq.httpBody = bodyData
       if let (qData, qResp) = try? await session.data(for: qwenReq),
          let qHttp = qResp as? HTTPURLResponse, qHttp.statusCode == 200, qData.count > 100 {
@@ -779,4 +790,80 @@ public class ThorVisionClient: ObservableObject {
 
     return AvatarSpeechResult(audioData: audioBytes, frameImages: frames, fps: fps)
   }
+
+  // MARK: - Agent 0 (Autonomous Task Agent)
+
+  /// Delegate a complex multi-step task to Thor Agent 0.
+  /// Agent 0 can execute shell commands, write code, browse the web, and coordinate
+  /// multi-step workflows autonomously.
+  public func agentZeroExecute(
+    taskDescription: String,
+    context: [String: String] = [:]
+  ) async throws -> String {
+    var messages: [[String: String]] = [
+      ["role": "system", "content": """
+        You are Agent 0, EDITH's autonomous task execution agent running on Thor infrastructure.
+        You have access to shell, code execution, web browsing, and file system tools.
+        Execute the user's task autonomously and report progress clearly.
+        If the task requires multiple steps, break them down and execute sequentially.
+        Report final results concisely.
+      """],
+      ["role": "user", "content": taskDescription]
+    ]
+
+    // Add context if provided
+    if !context.isEmpty {
+      let contextStr = context.map { "\($0.key): \($0.value)" }.joined(separator: "\n")
+      messages.append(["role": "system", "content": "Task context:\n\(contextStr)"])
+    }
+
+    let (response, _) = try await askThorConversationWithAudio(
+      messages: messages,
+      image: nil
+    )
+    return response
+  }
+
+  // MARK: - Agent IS (Information Synthesis Agent)
+
+  /// Delegate an information synthesis task to Thor Agent IS.
+  /// Agent IS researches, synthesizes information from multiple sources,
+  /// and provides comprehensive, well-structured answers with citations.
+  public func agentISSynthesize(
+    query: String,
+    sources: [String] = []
+  ) async throws -> String {
+    var messages: [[String: String]] = [
+      ["role": "system", "content": """
+        You are Agent IS (Information Synthesis), EDITH's research and analysis agent.
+        Synthesize information from available sources into comprehensive answers.
+        Cite sources where possible, structure your response clearly,
+        and distinguish between facts and inferences.
+      """],
+      ["role": "user", "content": query]
+    ]
+
+    if !sources.isEmpty {
+      let sourcesStr = sources.joined(separator: "\n")
+      messages.append(["role": "system", "content": "Available sources:\n\(sourcesStr)"])
+    }
+
+    let (response, _) = try await askThorConversationWithAudio(
+      messages: messages,
+      image: nil
+    )
+    return response
+  }
+
+  // MARK: - Thor Conversation Helpers for Autonomous Agent
+
+  /// Send a conversation to Thor with optional image and return text + audio.
+  /// This is the primary method used by AutonomousAgent for LLM reasoning.
+  public func thorConverse(
+    messages: [[String: String]],
+    image: UIImage? = nil
+  ) async throws -> (text: String, audio: Data?) {
+    return try await askThorConversationWithAudio(messages: messages, image: image)
+  }
 }
+

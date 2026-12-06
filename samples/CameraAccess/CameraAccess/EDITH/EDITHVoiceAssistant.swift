@@ -75,6 +75,15 @@ public class EDITHVoiceAssistant: NSObject, ObservableObject {
   ]
   @Published public var facialBlendshapes: [String: Float] = [:]
 
+  // MARK: - Autonomous Mode
+  @Published public var isAutonomousMode: Bool = false
+  @Published public var autonomousTaskStatus: String = "Idle"
+  @Published public var autonomousLastResult: String = ""
+
+  private var wakeWordDetector: WakeWordDetector?
+  private var autonomousAgent: AutonomousAgent?
+  private var wakeWordHandlerTask: Task<Void, Never>?
+
   private var meetingTimer: Timer?
   private var meetingStartTime: Date = Date()
 
@@ -136,6 +145,27 @@ public class EDITHVoiceAssistant: NSObject, ObservableObject {
 
   public func startEDITH() async {
     guard !isVoiceActive else { return }
+
+    // Initialize autonomous agent if not already done
+    if autonomousAgent == nil {
+      let agent = AutonomousAgent.shared
+      agent.initialize(
+        vpsHost: SettingsManager.shared.thorVisionHost.replacingOccurrences(of: "http://", with: "").replacingOccurrences(of: "https://", with: "").components(separatedBy: ":").first ?? "",
+        vpsPort: 22,
+        vpsUsername: "root",
+        vpsAuthMethod: .password("")
+      )
+      autonomousAgent = agent
+      wakeWordDetector = WakeWordDetector.shared
+      
+      // Set up wake word handler
+      autonomousAgent?.setWakeWordHandler { [weak self] in
+        Task { @MainActor [weak self] in
+          guard let self else { return }
+          self.handleWakeWordDetected()
+        }
+      }
+    }
 
     let permitted = await requestPermissions()
     guard permitted else {
@@ -243,7 +273,7 @@ public class EDITHVoiceAssistant: NSObject, ObservableObject {
   private func configureAudioSession() {
     let session = AVAudioSession.sharedInstance()
     // Permit Bluetooth and A2DP high-fidelity audio, with defaultToSpeaker as fallback when disconnected
-    let options: AVAudioSession.CategoryOptions = [.allowBluetooth, .allowBluetoothA2DP, .defaultToSpeaker]
+    let options: AVAudioSession.CategoryOptions = [.allowBluetoothHFP, .allowBluetoothA2DP, .defaultToSpeaker]
     try? session.setCategory(.playAndRecord, mode: .voiceChat, options: options)
     try? session.setPreferredSampleRate(16000)
     try? session.setPreferredIOBufferDuration(0.064)
@@ -366,43 +396,7 @@ public class EDITHVoiceAssistant: NSObject, ObservableObject {
   }
 
   // MARK: - Always-Awake Continuous Speech Processing
-
-  private func handleLiveTranscription(text: String, isFinal: Bool) {
-    guard isVoiceActive else { return }
-    guard !isEDITHSpeaking else { return }
-    let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !trimmed.isEmpty else { return }
-
-    // Update real-time transcription on UI
-    userTranscript = trimmed
-    state = .listening
-
-    // Silence endpointing timer: when user stops speaking for 1.2s, trigger AI response
-    silenceTimer?.invalidate()
-    silenceTimer = Timer.scheduledTimer(withTimeInterval: 1.2, repeats: false) { [weak self] _ in
-      Task { @MainActor [weak self] in
-        guard let self = self else { return }
-        self.silenceTimer = nil
-        guard self.isVoiceActive && !self.isEDITHSpeaking && !self.isMutedPostSpeech else { return }
-        let utterance = self.normalizeSTT(self.userTranscript.trimmingCharacters(in: .whitespacesAndNewlines))
-        if !utterance.isEmpty && self.isMeaningfulSpeech(utterance) {
-          await self.processEDITHQuery(utterance)
-        }
-      }
-    }
-
-    if isFinal {
-      silenceTimer?.invalidate()
-      silenceTimer = nil
-      Task {
-        guard self.isVoiceActive && !self.isEDITHSpeaking && !self.isMutedPostSpeech else { return }
-        let utterance = self.normalizeSTT(self.userTranscript.trimmingCharacters(in: .whitespacesAndNewlines))
-        if !utterance.isEmpty && self.isMeaningfulSpeech(utterance) {
-          await self.processEDITHQuery(utterance)
-        }
-      }
-    }
-  }
+  // handleLiveTranscription is defined in the Wake Word & Autonomous Command Handling section above
 
   private func isMeaningfulSpeech(_ text: String) -> Bool {
     let lower = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -430,6 +424,140 @@ public class EDITHVoiceAssistant: NSObject, ObservableObject {
       s = s.replacingOccurrences(of: k, with: v, options: .caseInsensitive)
     }
     return s
+  }
+
+  // MARK: - Wake Word & Autonomous Command Handling
+
+  /// Enable autonomous mode with wake word detection ("Hey Edith").
+  public func enableAutonomousMode() {
+    isAutonomousMode = true
+    autonomousTaskStatus = "Autonomous mode enabled"
+    // Wake words are matched on the always-on transcript (handleLiveTranscription).
+    // WakeWordDetector must not start: its second AVAudioEngine fails with AUIOClient 2003329396.
+    NSLog("[EDITH] Autonomous mode enabled with wake word detection")
+  }
+
+  /// Disable autonomous mode and stop wake word listening
+  public func disableAutonomousMode() {
+    isAutonomousMode = false
+    autonomousTaskStatus = "Autonomous mode disabled"
+    wakeWordDetector?.stopListening()
+    wakeWordHandlerTask?.cancel()
+    wakeWordHandlerTask = nil
+    NSLog("[EDITH] Autonomous mode disabled")
+  }
+
+  /// Called when wake word is detected - transitions to command-listening state
+  private func handleWakeWordDetected(event: WakeWordEvent? = nil) {
+    guard isAutonomousMode else { return }
+
+    let word = event?.wakeWord ?? "Edith"
+    autonomousTaskStatus = "Wake word heard: \(word) - listening for command"
+    lastSpokenText = ""
+
+    // Start listening for the next utterance as a command
+    wakeWordHandlerTask = Task { [weak self] in
+      try? await Task.sleep(nanoseconds: 500_000_000) // 0.5s for user to start speaking
+      guard let self else { return }
+      self.autonomousTaskStatus = "Listening for your command..."
+    }
+  }
+
+  /// Process a recognized utterance as either a normal query or an autonomous command.
+  /// When autonomous mode is on and we just heard the wake word, route to AutonomousAgent.
+  func handleLiveTranscription(text: String, isFinal: Bool) {
+    guard isVoiceActive else { return }
+    guard !isEDITHSpeaking else { return }
+    let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return }
+
+    userTranscript = trimmed
+    state = .listening
+
+    // Wake word check on the always-on transcript. Runs before the command gate.
+    if isAutonomousMode && wakeWordHandlerTask == nil {
+      let lower = trimmed.lowercased()
+      if WakeWordConfig.default.wakeWords.contains(where: { lower.contains($0) }) {
+        handleWakeWordDetected()
+        return
+      }
+    }
+
+    // After the wake word, route the next final utterance to the autonomous agent.
+    // Strip the wake phrase so it is not sent as part of the command.
+    if isAutonomousMode && wakeWordHandlerTask != nil && isFinal {
+      let command = WakeWordConfig.default.wakeWords
+        .reduce(trimmed) { $0.replacingOccurrences(of: $1, with: "", options: .caseInsensitive) }
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+      guard !command.isEmpty else { return }
+      wakeWordHandlerTask?.cancel()
+      wakeWordHandlerTask = nil
+      wakeWordDetector?.returnToListening()
+
+      Task {
+        await processAutonomousCommand(command)
+      }
+      return
+    }
+
+    // Normal EDITH flow: silence endpointing → AI response
+    silenceTimer?.invalidate()
+    silenceTimer = Timer.scheduledTimer(withTimeInterval: 1.2, repeats: false) { [weak self] _ in
+      Task { @MainActor [weak self] in
+        guard let self = self else { return }
+        self.silenceTimer = nil
+        guard self.isVoiceActive && !self.isEDITHSpeaking && !self.isMutedPostSpeech else { return }
+        let utterance = self.normalizeSTT(self.userTranscript.trimmingCharacters(in: .whitespacesAndNewlines))
+        if !utterance.isEmpty && self.isMeaningfulSpeech(utterance) {
+          await self.processEDITHQuery(utterance)
+        }
+      }
+    }
+
+    if isFinal {
+      silenceTimer?.invalidate()
+      silenceTimer = nil
+      Task {
+        guard self.isVoiceActive && !self.isEDITHSpeaking && !self.isMutedPostSpeech else { return }
+        let utterance = self.normalizeSTT(self.userTranscript.trimmingCharacters(in: .whitespacesAndNewlines))
+        if !utterance.isEmpty && self.isMeaningfulSpeech(utterance) {
+          await self.processEDITHQuery(utterance)
+        }
+      }
+    }
+  }
+
+  /// Process a user command through the AutonomousAgent for task execution.
+  private func processAutonomousCommand(_ command: String) async {
+    guard let agent = autonomousAgent else {
+      autonomousTaskStatus = "Autonomous agent not initialized"
+      return
+    }
+
+    agent.agentStatus = "Planning autonomous task..."
+    autonomousTaskStatus = "Planning: \(command)"
+
+    do {
+      let task = await agent.processUserQuery(command)
+
+      if task.requiresApproval {
+        autonomousTaskStatus = "Task planned - awaiting approval"
+        agent.agentStatus = "Awaiting your approval"
+        // Auto-approve safe-only tasks
+        if task.steps.allSatisfy({ $0.safetyLevel == .safe }) {
+          agent.approveTask(task, decision: .approve)
+        }
+      } else {
+        agent.agentStatus = "Executing autonomous task..."
+        await agent.executeTask(task)
+        autonomousLastResult = task.overallResult ?? "Task completed"
+        autonomousTaskStatus = "Task completed"
+      }
+    } catch {
+      autonomousTaskStatus = "Task failed: \(error.localizedDescription)"
+      agent.agentStatus = "Autonomous task error"
+      NSLog("[EDITH] Autonomous command failed: %@", error.localizedDescription)
+    }
   }
 
   private func isTakePhotoCommand(_ query: String) -> Bool {
