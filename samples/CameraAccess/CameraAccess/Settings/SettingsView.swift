@@ -191,7 +191,7 @@ struct SettingsView: View {
                 Text("Model")
                   .font(.caption)
                   .foregroundColor(.secondary)
-                TextField("claude-sonnet-4-20250514", text: $claudeModel)
+                TextField("claude-sonnet-5", text: $claudeModel)
                   .autocapitalization(.none)
                   .disableAutocorrection(true)
                   .font(.system(.body, design: .monospaced))

@@ -1,7 +1,7 @@
 import Foundation
 import SwiftUI
 
-/// HTTP bridge to the VisionClaw Claude gateway (`/claude/chat`).
+/// HTTP bridge to the VisionClaw Claude gateway (`/claude`).
 /// Sends text + optional base64 JPEG frames, receives Claude's text response.
 /// Unlike the Gemini/OpenClaw path there is no WebSocket and no separate tool
 /// router: Claude handles tool calling natively through the gateway's MCP layer.
@@ -29,7 +29,7 @@ final class ClaudeBridge: ObservableObject {
     conversationId: String? = nil
   ) async -> String {
     guard ClaudeConfig.isConfigured else {
-      let message = "Claude API key not configured. Add it in Settings."
+      let message = "Claude gateway address not set. Add it in Settings."
       lastError = message
       return message
     }
@@ -51,7 +51,9 @@ final class ClaudeBridge: ObservableObject {
     request.httpMethod = "POST"
     request.timeoutInterval = 60
     request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-    request.setValue("Bearer \(ClaudeConfig.apiKey)", forHTTPHeaderField: "Authorization")
+    if !ClaudeConfig.apiKey.isEmpty, ClaudeConfig.apiKey != "YOUR_CLAUDE_API_KEY" {
+      request.setValue("Bearer \(ClaudeConfig.apiKey)", forHTTPHeaderField: "Authorization")
+    }
 
     do {
       request.httpBody = try JSONSerialization.data(withJSONObject: body)
@@ -77,7 +79,7 @@ final class ClaudeBridge: ObservableObject {
       }
 
       guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-            let content = json["content"] as? String else {
+            let content = (json["text"] as? String) ?? (json["content"] as? String) else {
         lastError = "Could not parse Claude response."
         return lastError ?? "Parse error"
       }

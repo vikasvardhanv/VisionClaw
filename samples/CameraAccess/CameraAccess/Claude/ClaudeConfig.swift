@@ -9,7 +9,8 @@ enum ClaudeConfig {
   static var systemPrompt: String { SettingsManager.shared.claudeSystemPrompt }
 
   static var isConfigured: Bool {
-    return apiKey != "YOUR_CLAUDE_API_KEY" && !apiKey.isEmpty
+    // The gateway holds the Anthropic key. The app only needs the gateway address.
+    return !baseURL.isEmpty && !baseURL.contains("YOUR_MAC_HOSTNAME")
   }
 
   /// Base URL of the Claude gateway, scheme included (e.g. "http://Mac.local:18790" or "https://gw.example.com").

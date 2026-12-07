@@ -81,7 +81,7 @@ TOOLS:
 
 const claudeConfig: ServerConfig = {
   systemPrompt: DEFAULT_SYSTEM_PROMPT + skillLoader.buildSystemPromptSection(),
-  model: process.env.CLAUDE_MODEL || "claude-sonnet-4-20250514",
+  model: process.env.CLAUDE_MODEL || config.agentModel,
   maxTokens: 4096,
 };
 
