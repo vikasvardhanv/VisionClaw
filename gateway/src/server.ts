@@ -113,6 +113,10 @@ app.get("/claude/skills", (_req, res) => {
 });
 
 app.post("/claude/skills/reload", (_req, res) => {
+  // A reload resets the system prompt that all users share.
+  if (!isChairman(res.locals.userId)) {
+    return void res.status(403).json({ error: { message: "only the chairman can reload skills" } });
+  }
   skillLoader.reload();
   const newPrompt = DEFAULT_SYSTEM_PROMPT + skillLoader.buildSystemPromptSection();
   claudeClient.updateConfig({ systemPrompt: newPrompt });
