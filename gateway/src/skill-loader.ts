@@ -149,8 +149,11 @@ export class SkillLoader {
 
     const lines = ["\n\nAVAILABLE SKILLS:", "You have access to the following specialized skills. When the user's request matches a skill, use its instructions:", ""];
 
+    // Skills bundled with the gateway carry their full instructions. Others are listed by name only.
+    const bundled = path.join(process.cwd(), "skills") + path.sep;
     for (const skill of this.skills.values()) {
       lines.push(`- ${skill.name}: ${skill.description}`);
+      if (skill.filePath.startsWith(bundled)) lines.push(skill.content);
     }
 
     lines.push("", "To use a skill, follow its instructions when the user's request is relevant.");
