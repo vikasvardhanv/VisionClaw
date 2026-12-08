@@ -1,0 +1,7 @@
+{
+  "name": "visionclaw-channel",
+  "private": true,
+  "type": "module",
+  "scripts": { "test": "bun test.ts" },
+  "dependencies": { "@modelcontextprotocol/sdk": "^1.0.0" }
+}

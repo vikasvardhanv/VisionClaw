@@ -99,6 +99,11 @@
 	<dict>
 		<key>NSExceptionDomains</key>
 		<dict>
+			<key>100.118.169.9</key>
+			<dict>
+				<key>NSExceptionAllowsInsecureHTTPLoads</key>
+				<true/>
+			</dict>
 			<key>100.114.48.60</key>
 			<dict>
 				<key>NSExceptionAllowsInsecureHTTPLoads</key>

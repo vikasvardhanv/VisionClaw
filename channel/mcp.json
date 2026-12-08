@@ -1,0 +1,5 @@
+{
+  "mcpServers": {
+    "visionclaw": { "command": "bun", "args": ["run", "channel/server.ts"] }
+  }
+}

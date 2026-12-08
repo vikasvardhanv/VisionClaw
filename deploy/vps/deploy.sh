@@ -113,6 +113,8 @@ EOF
 step "6/6 checks"
 for _ in $(seq 1 24); do curl -sf -m 5 "https://$HOST/health" >/dev/null && break; sleep 5; done
 echo "gateway https://$HOST/health: $(curl -s -m 5 "https://$HOST/health" || echo unreachable)"
+code=$(curl -s -o /dev/null -w '%{http_code}' -m 5 "https://$HOST/claude/config")
+[ "$code" = 401 ] || { echo "SECURITY: /claude/config without a token returned $code, not 401" >&2; exit 1; }
 lk=000
 for _ in $(seq 1 12); do
   lk=$(curl -s -o /dev/null -w '%{http_code}' -m 5 "https://$LK_HOST" || true)

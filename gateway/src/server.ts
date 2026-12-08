@@ -33,7 +33,7 @@ import { MCPManager } from "./mcp-manager.js";
 import { ClaudeClient } from "./claude-client.js";
 import { ConversationStore } from "./conversation.js";
 import { SkillLoader } from "./skill-loader.js";
-import { gatewayAuth, rateLimiter, RequestQueue } from "./middleware.js";
+import { rateLimiter, RequestQueue } from "./middleware.js";
 import { createChatRouter } from "./routes/chat.js";
 import { createHealthRouter } from "./routes/health.js";
 import { createConfigRouter } from "./routes/config.js";
@@ -89,8 +89,19 @@ const claudeClient = new ClaudeClient(mcpManager, claudeConfig);
 const conversations = new ConversationStore();
 const requestQueue = new RequestQueue(2);
 
-app.use("/claude", gatewayAuth(), rateLimiter(30), createChatRouter(claudeClient, conversations, requestQueue));
+// Fail closed: every /claude/* route needs the same bearer token as the rest of the gateway.
+app.use("/claude", (req, res, next) => {
+  res.locals.userId = userFromRequest(req);
+  if (res.locals.userId) return next();
+  res.status(401).json({ error: { message: "invalid or missing gateway token" } });
+});
+app.use("/claude", rateLimiter(30), createChatRouter(claudeClient, conversations, requestQueue));
 app.use("/claude/health", createHealthRouter(mcpManager, conversations, skillLoader));
+// All users share the model and the system prompt. Only the chairman can change them.
+app.use("/claude/config", (req, res, next) => {
+  if (req.method === "GET" || isChairman(res.locals.userId)) return next();
+  res.status(403).json({ error: { message: "only the chairman can change the config" } });
+});
 app.use("/claude/config", createConfigRouter(claudeClient));
 app.use("/claude/tools", createToolsRouter(mcpManager, skillLoader));
 

@@ -9,6 +9,7 @@ RUN npm ci --include=dev
 COPY tsconfig.json ./
 COPY src ./src
 COPY public ./public
+COPY skills ./skills
 
 ENV NODE_ENV=production
 ENV PORT=8788
