@@ -12,13 +12,10 @@ export function createChatRouter(
   const router = express.Router();
 
   router.post("/", async (req, res) => {
-    const { conversation_id, text, images, system_prompt, model, max_tokens } = req.body as {
+    const { conversation_id, text, images } = req.body as {
       conversation_id?: string;
       text?: string;
       images?: string[];
-      system_prompt?: string;
-      model?: string;
-      max_tokens?: number;
     };
 
     if (!text) {
@@ -27,15 +24,9 @@ export function createChatRouter(
     }
 
     const conversationId = conversation_id || `conv_${Date.now()}`;
-    const history = (conversations.get(conversationId) ?? []) as Array<{ role: "user" | "assistant"; content: string }>;
-
-    if (system_prompt || model || max_tokens) {
-      claudeClient.updateConfig({
-        systemPrompt: system_prompt ?? claudeClient.getConfig().systemPrompt,
-        model: model ?? claudeClient.getConfig().model,
-        maxTokens: max_tokens ?? claudeClient.getConfig().maxTokens,
-      });
-    }
+    // The key includes the user, so one user cannot read the history of a different user.
+    const historyKey = `${res.locals.userId}:${conversationId}`;
+    const history = (conversations.get(historyKey) ?? []) as Array<{ role: "user" | "assistant"; content: string }>;
 
     try {
       const result = await requestQueue.enqueue(() =>
@@ -47,7 +38,7 @@ export function createChatRouter(
         { role: "user", content: text },
         { role: "assistant", content: result.responseText },
       ];
-      conversations.set(conversationId, updatedHistory);
+      conversations.set(historyKey, updatedHistory);
 
       res.json({
         id: `msg_${Date.now()}`,
