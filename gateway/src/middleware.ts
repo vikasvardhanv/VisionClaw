@@ -1,19 +1,5 @@
 import type { Request, Response, NextFunction } from "express";
 
-export function gatewayAuth() {
-  const apiKey = process.env.GATEWAY_API_KEY;
-  if (!apiKey) return (_req: Request, _res: Response, next: NextFunction) => next();
-
-  return (req: Request, res: Response, next: NextFunction) => {
-    const auth = req.header("authorization");
-    if (!auth || !auth.startsWith("Bearer ") || auth.slice("Bearer ".length).trim() !== apiKey) {
-      res.status(401).json({ error: { message: "invalid or missing gateway API key" } });
-      return;
-    }
-    next();
-  };
-}
-
 export function rateLimiter(maxPerMinute: number) {
   const hits = new Map<string, { count: number; windowStart: number }>();
 
